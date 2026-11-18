@@ -13,7 +13,7 @@ use nfm_common::network::EventCounters;
 use serde::{Deserialize, Serialize};
 use serde_json;
 
-pub const REPORT_VERSION: &str = "1.1";
+pub const REPORT_VERSION: &str = "1.2";
 
 #[derive(Debug, Default, Deserialize, PartialEq, Serialize)]
 #[cfg_attr(test, derive(Clone))]
@@ -26,6 +26,8 @@ pub struct NfmReport {
     pub failed_reports: u32,
     pub report_version: String,
     pub k8s_metadata: K8sMetadata,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_stats: Option<DnsStats>,
 }
 
 impl NfmReport {
@@ -39,6 +41,7 @@ impl NfmReport {
             failed_reports: 0,
             report_version: REPORT_VERSION.into(),
             k8s_metadata: K8sMetadata::default(),
+            dns_stats: None,
         }
     }
 
@@ -69,9 +72,154 @@ impl NfmReport {
     pub fn set_k8s_metadata(&mut self, k8s_metadata: K8sMetadata) {
         self.k8s_metadata = k8s_metadata;
     }
+
+    pub fn set_dns_stats(&mut self, dns_stats: DnsStats) {
+        self.dns_stats = Some(dns_stats);
+    }
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, PartialOrd, Serialize)]
+/// DNS traffic observed during one publish interval, attributed to its originator.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct DnsStats {
+    pub lookups: Vec<DnsLookupEntry>,
+    /// Client-side health of each resolver address.
+    #[serde(default)]
+    pub resolvers: Vec<DnsResolverStats>,
+    /// Server-side view of cgroups that answer DNS (CoreDNS, NodeLocal DNSCache, proxies).
+    #[serde(default)]
+    pub served: Vec<DnsServedStats>,
+    pub counters: DnsCounters,
+}
+
+/// Who made a lookup or served DNS. Only one of the pod fields or `cgroup_path` is set.
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, PartialOrd, Ord, Serialize)]
+pub struct DnsOrigin {
+    /// One of `pod`, `host`, `coredns_upstream`, `nodelocaldns_upstream` or `unknown`.
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pod_namespace: Option<String>,
+    /// Set for lookups made outside a pod cgroup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cgroup_path: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, PartialOrd, Ord, Serialize)]
+pub struct DnsLookupEntry {
+    #[serde(flatten)]
+    pub origin: DnsOrigin,
+    pub name: String,
+    pub qtype: String,
+    /// Response code, or `NO_RESPONSE` when no response was seen before the timeout.
+    pub rcode: String,
+    pub answers: Vec<String>,
+    /// Resolver address, as seen by the client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server: Option<String>,
+    /// `coredns`, `nodelocaldns`, `vpc_resolver` or `systemd_resolved`, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_role: Option<String>,
+    pub count: u64,
+    /// Time from the first query to the response, in microseconds.
+    pub latency_us: MetricHistogram,
+    /// Queries re-sent before an answer (or the timeout).
+    pub retries: u64,
+    /// Responses with the TC bit set.
+    pub truncated: u64,
+    /// TCP queries that followed a truncated UDP response.
+    pub tcp_fallbacks: u64,
+    pub max_response_bytes: u32,
+    /// UDP payload size the client advertised with EDNS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub edns_udp_size: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_min: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_max: Option<u32>,
+    /// Extended DNS error info codes (RFC 8914).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ede_codes: Vec<u16>,
+    pub cluster_local: bool,
+    /// The name this query was generated from by the resolv.conf search list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expansion_of: Option<String>,
+    /// Same as `expansion_of.is_some()`.
+    pub search_expansion: bool,
+    /// Search-list resolutions this entry was the final answer of, and the queries they took.
+    pub resolutions: u64,
+    pub queries_in_resolutions: u64,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, PartialOrd, Ord, Serialize)]
+pub struct DnsResolverStats {
+    pub server: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
+    pub queries: u64,
+    pub responses: u64,
+    pub timeouts: u64,
+    pub rcodes: std::collections::BTreeMap<String, u64>,
+    pub truncated: u64,
+    pub icmp_unreachable: u64,
+    pub latency_us: MetricHistogram,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Eq, PartialEq, PartialOrd, Ord, Serialize)]
+pub struct DnsServedStats {
+    #[serde(flatten)]
+    pub origin: DnsOrigin,
+    pub queries: u64,
+    pub responses: u64,
+    /// Queries without a response before the timeout.
+    pub unanswered: u64,
+    pub rcodes: std::collections::BTreeMap<String, u64>,
+    /// Time from query in to response out, in microseconds.
+    pub latency_us: MetricHistogram,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct DnsCounters {
+    pub bpf_packets_matched: u64,
+    pub bpf_packets_truncated: u64,
+    pub records_dropped: u64,
+    pub records_read: u64,
+    pub packet_parse_errors: u64,
+    pub messages_decoded: u64,
+    pub messages_decode_failed: u64,
+    pub tcp_messages: u64,
+    pub tcp_multi_segment: u64,
+    pub queries_sent: u64,
+    pub responses_matched: u64,
+    pub responses_unmatched: u64,
+    pub late_responses: u64,
+    pub queries_timed_out: u64,
+    pub retransmits: u64,
+    pub truncated_responses: u64,
+    pub tcp_fallbacks: u64,
+    /// Responses larger than 1232 bytes, which risk IP fragmentation.
+    pub large_responses: u64,
+    /// Matched responses whose client port differs from the query's, because of NAT.
+    pub nat_port_rewrites: u64,
+    /// Timeouts of A or AAAA queries sent in parallel with the other type on one socket.
+    pub parallel_af_timeouts: u64,
+    /// ICMP unreachable errors for DNS queries.
+    pub icmp_unreachable: u64,
+    pub served_queries: u64,
+    pub served_responses: u64,
+    pub cgroups_unresolved: u64,
+    pub cgroup_scans: u64,
+    pub cgroups_cached: u64,
+    pub pending_queries: u64,
+    pub distinct_lookups: u64,
+    pub lookups_json_bytes: u64,
+}
+
+#[derive(
+    Clone, Copy, Debug, Default, Deserialize, Eq, Hash, PartialEq, PartialOrd, Ord, Serialize,
+)]
 pub struct MetricHistogram {
     pub count: u32,
     pub min: u32,

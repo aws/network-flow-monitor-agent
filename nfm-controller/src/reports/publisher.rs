@@ -1,12 +1,16 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::reports::report_otlp::NfmReportOTLP;
+use crate::utils::Clock;
 use crate::{
     reports::report::NfmReport,
     utils::{clock::RealTimeClock, credentials::get_credentials_provider},
     OnOff, Options,
 };
 use log::info;
+use prost::Message;
+use std::io::Write;
 
 pub use super::publisher_amp::ReportPublisherAmazonManagedPrometheus;
 pub use super::publisher_endpoint::ReportPublisherOTLP;
@@ -37,6 +41,41 @@ impl ReportPublisher for ReportPublisherLog {
     }
 }
 
+/// Logs the OTLP payload the endpoint publisher would send, as JSON, with its encoded sizes.
+pub struct ReportPublisherOtlpLog {
+    clock: RealTimeClock,
+}
+
+impl ReportPublisherOtlpLog {
+    pub fn new() -> Self {
+        ReportPublisherOtlpLog {
+            clock: RealTimeClock {},
+        }
+    }
+}
+
+impl Default for ReportPublisherOtlpLog {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReportPublisher for ReportPublisherOtlpLog {
+    fn publish(&self, report: &NfmReport) -> bool {
+        let timestamp_ns = crate::utils::clock::timespec_to_nsec(self.clock.now());
+        let export = NfmReportOTLP::build_export(report, timestamp_ns);
+        let protobuf = export.encode_to_vec();
+        let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        let gzip_bytes = encoder
+            .write_all(&protobuf)
+            .and_then(|_| encoder.finish())
+            .map(|v| v.len())
+            .unwrap_or_default();
+        info!(otlp:serde = export, protobuf_bytes = protobuf.len(), gzip_bytes; "OTLP report");
+        true
+    }
+}
+
 pub struct MultiPublisher {
     publishers: Vec<Box<dyn ReportPublisher + Send>>,
 }
@@ -56,6 +95,9 @@ impl MultiPublisher {
         let mut publisher_builder = MultiPublisher::builder();
         if opt.log_reports == OnOff::On {
             publisher_builder.with_publisher(Box::new(ReportPublisherLog::new()));
+        }
+        if opt.log_otlp_reports == OnOff::On {
+            publisher_builder.with_publisher(Box::new(ReportPublisherOtlpLog::new()));
         }
         if opt.publish_reports == OnOff::On {
             assert!(
@@ -290,6 +332,10 @@ mod tests {
             prometheus_workspace_id: String::new(),
             prometheus_region: String::new(),
             max_sock_props: None,
+            dns_capture: OnOff::Off,
+            dns_ringbuf_mb: 8,
+            dns_success_detail: crate::DnsSuccessDetail::Full,
+            log_otlp_reports: OnOff::Off,
         }
     }
 
@@ -314,6 +360,10 @@ mod tests {
             prometheus_workspace_id: String::new(),
             prometheus_region: String::new(),
             max_sock_props: None,
+            dns_capture: OnOff::Off,
+            dns_ringbuf_mb: 8,
+            dns_success_detail: crate::DnsSuccessDetail::Full,
+            log_otlp_reports: OnOff::Off,
         }
     }
 }

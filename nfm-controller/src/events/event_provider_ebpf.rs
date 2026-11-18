@@ -12,6 +12,7 @@ use nfm_common::constants::{
     MAX_ENTRIES_SK_STATS_HI, MAX_ENTRIES_SK_STATS_LO, NFM_CONTROL_MAP_NAME, NFM_COUNTERS_MAP_NAME,
     NFM_SK_PROPS_RB_MAP_NAME, NFM_SK_STATS_MAP_NAME, SK_STATS_TO_PROPS_RATIO,
 };
+use nfm_common::dns::NFM_DNS_EVENTS_MAP_NAME;
 use nfm_common::network::{
     ControlData, CpuSockKey, EventCounters, SockKey, SockPropsEntry, SockStats,
 };
@@ -58,6 +59,7 @@ pub struct EventProviderEbpf<C: Clock> {
 fn instantiate_ebpf_object(
     sock_props_max_entries: u64,
     sock_stats_max_entries: u64,
+    dns_ringbuf_bytes: u32,
 ) -> Result<Ebpf> {
     // Embed the eBPF raw bytes at compile time, and load them into the kernel at runtime.
     let ebpf_bytes = include_bytes_aligned!(env!("BPF_OBJECT_PATH"));
@@ -70,6 +72,7 @@ fn instantiate_ebpf_object(
             sock_stats_max_entries.try_into().unwrap(),
         )
         .set_max_entries(NFM_SK_PROPS_RB_MAP_NAME, ringbuf_size)
+        .set_max_entries(NFM_DNS_EVENTS_MAP_NAME, dns_ringbuf_bytes)
         .load(ebpf_bytes)
         .context("Failed to parse eBPF program")
 }
@@ -232,6 +235,7 @@ impl<C: Clock> EventProviderEbpf<C> {
         cgroup: &String,
         notrack_secs: u64,
         max_sock_props_override: Option<u64>,
+        dns_ringbuf_bytes: u32,
         clock: C,
     ) -> Result<Self> {
         let cgroup_file = File::open(cgroup).context(format!("cgroup file not found: {cgroup}"))?;
@@ -251,8 +255,11 @@ impl<C: Clock> EventProviderEbpf<C> {
             }
             None => map_max_entries(mem_total_bytes),
         };
-        let mut ebpf_handle =
-            instantiate_ebpf_object(sock_props_max_entries, sock_stats_max_entries)?;
+        let mut ebpf_handle = instantiate_ebpf_object(
+            sock_props_max_entries,
+            sock_stats_max_entries,
+            dns_ringbuf_bytes,
+        )?;
 
         let program: &mut SockOps = ebpf_handle
             .program_mut(EBPF_PROGRAM_NAME)
@@ -307,6 +314,11 @@ impl<C: Clock> EventProviderEbpf<C> {
         };
         provider.increase_sampling_interval();
         Ok(provider)
+    }
+
+    /// Gives access to the loaded eBPF object, to load the other programs it contains.
+    pub fn ebpf_mut(&mut self) -> &mut Ebpf {
+        &mut self.ebpf_handle
     }
 
     fn increase_sampling_interval(&mut self) {

@@ -1,6 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+pub mod dns;
 pub mod event_filter;
 pub mod event_filter_top_loss;
 pub mod event_provider;

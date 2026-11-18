@@ -16,6 +16,8 @@ pub use ebpf_mocks::*;
 pub mod constants;
 pub use constants::*;
 
+pub mod dns;
+
 pub mod network;
 pub use network::*;
 

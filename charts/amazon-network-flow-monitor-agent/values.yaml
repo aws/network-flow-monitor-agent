@@ -38,6 +38,12 @@ env:
   OPEN_METRICS_PORT: "9109"
   OPEN_METRICS_ADDRESS: "0.0.0.0"
   # DISABLE_PUBLISHING: "true"
+  # Per-pod DNS lookup capture (POC). The ring buffer is charged to the agent's memory limit.
+  DNS_CAPTURE: "off"
+  # DNS_RINGBUF_MB: "8"
+  # "full" or "names" (drop answers from successful lookups). Errors always keep full detail.
+  # DNS_SUCCESS_DETAIL: "full"
+  # LOG_OTLP_REPORTS: "on"
 
 # CA Certificate Bundle configuration
 # Allows mounting a custom CA certificate bundle from a Kubernetes Secret

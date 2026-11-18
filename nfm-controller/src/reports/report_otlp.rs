@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::reports::report::NfmReport;
+use crate::reports::report::{DnsLookupEntry, DnsOrigin, MetricHistogram, NfmReport};
 
 use log::error;
 use opentelemetry_proto::tonic::{
@@ -22,6 +22,10 @@ const SCOPE_NAME_NETWORK_STAT: &str = "network_stats";
 const SCOPE_NAME_HOST_STAT: &str = "host_stats";
 const SCOPE_NAME_PROCESS_STAT: &str = "process_stats";
 const SCOPE_NAME_COUNTERS: &str = "counters";
+const SCOPE_NAME_DNS_LOOKUP: &str = "dns_lookup";
+const SCOPE_NAME_DNS_RESOLVER: &str = "dns_resolver";
+const SCOPE_NAME_DNS_SERVED: &str = "dns_served";
+const SCOPE_NAME_DNS_COUNTERS: &str = "dns_counters";
 
 const METADATA_SERVICE_NAME: &str = "service.name";
 const METADATA_SERVICE_VERSION: &str = "service.version";
@@ -31,6 +35,181 @@ const METADATA_K8S_NODE_NAME: &str = "k8s_node_name";
 const METADATA_K8S_EKS_CLUSTER_NAME: &str = "k8s_eks_cluster_name";
 
 pub struct NfmReportOTLP {}
+
+/// How DNS lookups are laid out in OTLP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DnsOtlpLayout {
+    /// One scope per lookup entry, with the origin and lookup in scope attributes.
+    PerLookup,
+    /// One scope per origin (pod or cgroup); each lookup is a data point with its own attributes.
+    PerOrigin,
+}
+
+pub const DNS_OTLP_LAYOUT: DnsOtlpLayout = DnsOtlpLayout::PerLookup;
+
+const SCOPE_NAME_DNS_LOOKUPS: &str = "dns_lookups";
+
+fn lookup_attributes(e: &DnsLookupEntry) -> Vec<KeyValue> {
+    let mut attrs = vec![
+        kv("dns.name", &e.name),
+        kv("dns.qtype", &e.qtype),
+        kv("dns.rcode", &e.rcode),
+    ];
+    if !e.answers.is_empty() {
+        attrs.push(kv("dns.answers", &e.answers.join(",")));
+    }
+    if let Some(server) = &e.server {
+        attrs.push(kv("dns.server", server));
+    }
+    if let Some(role) = &e.server_role {
+        attrs.push(kv("dns.server_role", role));
+    }
+    if let Some(base) = &e.expansion_of {
+        attrs.push(kv("dns.expansion_of", base));
+    }
+    if !e.ede_codes.is_empty() {
+        let codes: Vec<String> = e.ede_codes.iter().map(u16::to_string).collect();
+        attrs.push(kv("dns.ede_codes", &codes.join(",")));
+    }
+    attrs
+}
+
+fn number_point(timestamp_ns: u64, attributes: Vec<KeyValue>, value: u64) -> NumberDataPoint {
+    NumberDataPoint {
+        attributes,
+        time_unix_nano: timestamp_ns,
+        start_time_unix_nano: timestamp_ns,
+        value: Some(number_data_point::Value::AsInt(value as i64)),
+        ..Default::default()
+    }
+}
+
+/// One scope per origin. Each metric has one data point per lookup that has a value for it.
+fn add_dns_lookups_per_origin(
+    lookups: &[DnsLookupEntry],
+    timestamp_ns: u64,
+    resource_metrics: &mut ResourceMetrics,
+) {
+    let mut by_origin: std::collections::BTreeMap<&DnsOrigin, Vec<&DnsLookupEntry>> =
+        std::collections::BTreeMap::new();
+    for e in lookups {
+        by_origin.entry(&e.origin).or_default().push(e);
+    }
+    for (origin, entries) in by_origin {
+        let attrs: Vec<Vec<KeyValue>> = entries.iter().map(|e| lookup_attributes(e)).collect();
+        let mut sm = scope_metrics(SCOPE_NAME_DNS_LOOKUPS, origin_attributes(origin));
+
+        let sum_metric = |name: &str, value: &dyn Fn(&DnsLookupEntry) -> u64, keep_zero: bool| {
+            let data_points: Vec<NumberDataPoint> = entries
+                .iter()
+                .zip(&attrs)
+                .filter(|(e, _)| keep_zero || value(e) > 0)
+                .map(|(e, a)| number_point(timestamp_ns, a.clone(), value(e)))
+                .collect();
+            (!data_points.is_empty()).then(|| Metric {
+                name: name.to_string(),
+                data: Some(Data::Sum(Sum {
+                    data_points,
+                    aggregation_temporality: AggregationTemporality::Delta.into(),
+                    is_monotonic: true,
+                })),
+                ..Default::default()
+            })
+        };
+        let gauge_metric = |name: &str, value: &dyn Fn(&DnsLookupEntry) -> Option<u64>| {
+            let data_points: Vec<NumberDataPoint> = entries
+                .iter()
+                .zip(&attrs)
+                .filter_map(|(e, a)| value(e).map(|v| number_point(timestamp_ns, a.clone(), v)))
+                .collect();
+            (!data_points.is_empty()).then(|| Metric {
+                name: name.to_string(),
+                data: Some(Data::Gauge(Gauge { data_points })),
+                ..Default::default()
+            })
+        };
+
+        let mut metrics = vec![
+            sum_metric("lookups", &|e| e.count, true),
+            sum_metric("retries", &|e| e.retries, false),
+            sum_metric("truncated", &|e| e.truncated, false),
+            sum_metric("tcp_fallbacks", &|e| e.tcp_fallbacks, false),
+            sum_metric("resolutions", &|e| e.resolutions, false),
+            sum_metric(
+                "queries_in_resolutions",
+                &|e| e.queries_in_resolutions,
+                false,
+            ),
+            gauge_metric("max_response_bytes", &|e| Some(e.max_response_bytes as u64)),
+            gauge_metric("edns_udp_size", &|e| e.edns_udp_size.map(u64::from)),
+            gauge_metric("ttl_min", &|e| e.ttl_min.map(u64::from)),
+            gauge_metric("ttl_max", &|e| e.ttl_max.map(u64::from)),
+        ];
+        let latency: Vec<HistogramDataPoint> = entries
+            .iter()
+            .zip(&attrs)
+            .filter(|(e, _)| e.latency_us.count > 0)
+            .map(|(e, a)| HistogramDataPoint {
+                attributes: a.clone(),
+                time_unix_nano: timestamp_ns,
+                start_time_unix_nano: timestamp_ns,
+                count: e.latency_us.count.into(),
+                sum: Some(e.latency_us.sum as f64),
+                min: Some(e.latency_us.min.into()),
+                max: Some(e.latency_us.max.into()),
+                ..Default::default()
+            })
+            .collect();
+        if !latency.is_empty() {
+            metrics.push(Some(Metric {
+                name: "latency_us".into(),
+                data: Some(Data::Histogram(Histogram {
+                    data_points: latency,
+                    aggregation_temporality: AggregationTemporality::Delta.into(),
+                })),
+                ..Default::default()
+            }));
+        }
+        sm.metrics = metrics.into_iter().flatten().collect();
+        resource_metrics.scope_metrics.push(sm);
+    }
+}
+
+fn kv(key: &str, value: &str) -> KeyValue {
+    KeyValue {
+        key: key.to_string(),
+        value: Some(AnyValue {
+            value: Some(Value::StringValue(value.to_string())),
+        }),
+        key_strindex: 0,
+    }
+}
+
+fn origin_attributes(origin: &DnsOrigin) -> Vec<KeyValue> {
+    let mut attrs = vec![kv("dns.source", &origin.source)];
+    for (key, value) in [
+        ("k8s.pod.uid", &origin.pod_uid),
+        ("k8s.pod.name", &origin.pod_name),
+        ("k8s.namespace.name", &origin.pod_namespace),
+        ("cgroup.path", &origin.cgroup_path),
+    ] {
+        if let Some(value) = value {
+            attrs.push(kv(key, value));
+        }
+    }
+    attrs
+}
+
+fn scope_metrics(name: &str, attributes: Vec<KeyValue>) -> ScopeMetrics {
+    ScopeMetrics {
+        scope: Some(InstrumentationScope {
+            name: name.to_string(),
+            attributes,
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+}
 
 impl From<ReportValue> for Value {
     fn from(report_val: ReportValue) -> Self {
@@ -282,6 +461,156 @@ impl NfmReportOTLP {
         resource_metrics.scope_metrics.push(scope_metrics);
     }
 
+    fn add_dns_stats(
+        report: &NfmReport,
+        timestamp_ns: u64,
+        resource_metrics: &mut ResourceMetrics,
+        layout: DnsOtlpLayout,
+    ) {
+        let Some(dns) = &report.dns_stats else {
+            return;
+        };
+        let push = |scope_metrics: &mut ScopeMetrics, metric: Result<Metric, String>| match metric {
+            Ok(metric) => scope_metrics.metrics.push(metric),
+            Err(e) => error!(msg = e; "Error building metric"),
+        };
+        let sum = |v: u64| ReportValue::UInt(v);
+        let histo = |h: &MetricHistogram| ReportValue::Histogram(*h);
+
+        if layout == DnsOtlpLayout::PerOrigin {
+            add_dns_lookups_per_origin(&dns.lookups, timestamp_ns, resource_metrics);
+        }
+        for e in dns
+            .lookups
+            .iter()
+            .filter(|_| layout == DnsOtlpLayout::PerLookup)
+        {
+            let mut attrs = origin_attributes(&e.origin);
+            attrs.push(kv("dns.name", &e.name));
+            attrs.push(kv("dns.qtype", &e.qtype));
+            attrs.push(kv("dns.rcode", &e.rcode));
+            if !e.answers.is_empty() {
+                attrs.push(kv("dns.answers", &e.answers.join(",")));
+            }
+            if let Some(server) = &e.server {
+                attrs.push(kv("dns.server", server));
+            }
+            if let Some(role) = &e.server_role {
+                attrs.push(kv("dns.server_role", role));
+            }
+            if let Some(base) = &e.expansion_of {
+                attrs.push(kv("dns.expansion_of", base));
+            }
+            if !e.ede_codes.is_empty() {
+                let codes: Vec<String> = e.ede_codes.iter().map(u16::to_string).collect();
+                attrs.push(kv("dns.ede_codes", &codes.join(",")));
+            }
+            attrs.push(kv("dns.cluster_local", &e.cluster_local.to_string()));
+
+            let mut sm = scope_metrics(SCOPE_NAME_DNS_LOOKUP, attrs);
+            push(
+                &mut sm,
+                build_metric_sum("lookups".into(), timestamp_ns, sum(e.count)),
+            );
+            if e.latency_us.count > 0 {
+                push(
+                    &mut sm,
+                    build_metric_histogram("latency_us".into(), timestamp_ns, histo(&e.latency_us)),
+                );
+            }
+            for (name, v) in [
+                ("retries", e.retries),
+                ("truncated", e.truncated),
+                ("tcp_fallbacks", e.tcp_fallbacks),
+                ("resolutions", e.resolutions),
+                ("queries_in_resolutions", e.queries_in_resolutions),
+            ] {
+                if v > 0 {
+                    push(&mut sm, build_metric_sum(name.into(), timestamp_ns, sum(v)));
+                }
+            }
+            let gauges = [
+                ("max_response_bytes", Some(e.max_response_bytes as u64)),
+                ("edns_udp_size", e.edns_udp_size.map(u64::from)),
+                ("ttl_min", e.ttl_min.map(u64::from)),
+                ("ttl_max", e.ttl_max.map(u64::from)),
+            ];
+            for (name, v) in gauges {
+                if let Some(v) = v {
+                    push(
+                        &mut sm,
+                        build_metric_gauge(name.into(), timestamp_ns, sum(v)),
+                    );
+                }
+            }
+            resource_metrics.scope_metrics.push(sm);
+        }
+
+        for r in &dns.resolvers {
+            let mut attrs = vec![kv("dns.server", &r.server)];
+            if let Some(role) = &r.role {
+                attrs.push(kv("dns.server_role", role));
+            }
+            let mut sm = scope_metrics(SCOPE_NAME_DNS_RESOLVER, attrs);
+            for (name, v) in [
+                ("queries", r.queries),
+                ("responses", r.responses),
+                ("timeouts", r.timeouts),
+                ("truncated", r.truncated),
+                ("icmp_unreachable", r.icmp_unreachable),
+            ] {
+                push(&mut sm, build_metric_sum(name.into(), timestamp_ns, sum(v)));
+            }
+            for (rcode, v) in &r.rcodes {
+                push(
+                    &mut sm,
+                    build_metric_sum(format!("rcode.{rcode}"), timestamp_ns, sum(*v)),
+                );
+            }
+            if r.latency_us.count > 0 {
+                push(
+                    &mut sm,
+                    build_metric_histogram("latency_us".into(), timestamp_ns, histo(&r.latency_us)),
+                );
+            }
+            resource_metrics.scope_metrics.push(sm);
+        }
+
+        for s in &dns.served {
+            let mut sm = scope_metrics(SCOPE_NAME_DNS_SERVED, origin_attributes(&s.origin));
+            for (name, v) in [
+                ("queries", s.queries),
+                ("responses", s.responses),
+                ("unanswered", s.unanswered),
+            ] {
+                push(&mut sm, build_metric_sum(name.into(), timestamp_ns, sum(v)));
+            }
+            for (rcode, v) in &s.rcodes {
+                push(
+                    &mut sm,
+                    build_metric_sum(format!("rcode.{rcode}"), timestamp_ns, sum(*v)),
+                );
+            }
+            if s.latency_us.count > 0 {
+                push(
+                    &mut sm,
+                    build_metric_histogram("latency_us".into(), timestamp_ns, histo(&s.latency_us)),
+                );
+            }
+            resource_metrics.scope_metrics.push(sm);
+        }
+
+        let mut sm = scope_metrics(SCOPE_NAME_DNS_COUNTERS, vec![]);
+        if let Ok(serde_json::Value::Object(map)) = serde_json::to_value(dns.counters) {
+            for (name, v) in map {
+                if let Some(v) = v.as_u64() {
+                    push(&mut sm, build_metric_sum(name, timestamp_ns, sum(v)));
+                }
+            }
+        }
+        resource_metrics.scope_metrics.push(sm);
+    }
+
     fn add_resource_data(report: &NfmReport, resource_metrics: &mut ResourceMetrics) {
         let mut resource = Resource::default();
 
@@ -338,13 +667,22 @@ impl NfmReportOTLP {
         });
     }
 
-    fn build_export(report: &NfmReport, timestamp_ns: u64) -> ExportMetricsServiceRequest {
+    pub fn build_export(report: &NfmReport, timestamp_ns: u64) -> ExportMetricsServiceRequest {
+        Self::build_export_with_layout(report, timestamp_ns, DNS_OTLP_LAYOUT)
+    }
+
+    pub fn build_export_with_layout(
+        report: &NfmReport,
+        timestamp_ns: u64,
+        layout: DnsOtlpLayout,
+    ) -> ExportMetricsServiceRequest {
         let mut resource_metrics = ResourceMetrics::default();
         NfmReportOTLP::add_resource_data(report, &mut resource_metrics);
         NfmReportOTLP::add_network_stats(report, timestamp_ns, &mut resource_metrics);
         NfmReportOTLP::add_process_stats(report, timestamp_ns, &mut resource_metrics);
         NfmReportOTLP::add_host_stats(report, timestamp_ns, &mut resource_metrics);
         NfmReportOTLP::add_counters(report, timestamp_ns, &mut resource_metrics);
+        NfmReportOTLP::add_dns_stats(report, timestamp_ns, &mut resource_metrics, layout);
 
         ExportMetricsServiceRequest {
             resource_metrics: vec![resource_metrics],
@@ -382,6 +720,74 @@ mod tests {
     };
     use crate::HostStats;
     use nfm_common::network::{EventCounters, SockContext, AF_INET};
+
+    #[test]
+    fn test_dns_stats_to_otlp() {
+        use crate::reports::report::{DnsLookupEntry, DnsOrigin, DnsResolverStats, DnsStats};
+        let mut report = NfmReport::new();
+        report.set_dns_stats(DnsStats {
+            lookups: vec![DnsLookupEntry {
+                origin: DnsOrigin {
+                    source: "pod".into(),
+                    pod_name: Some("web".into()),
+                    pod_namespace: Some("shop".into()),
+                    ..Default::default()
+                },
+                name: "db.example.com".into(),
+                qtype: "A".into(),
+                rcode: "SERVFAIL".into(),
+                server: Some("10.100.0.10".into()),
+                count: 3,
+                latency_us: MetricHistogram {
+                    count: 3,
+                    min: 100,
+                    max: 900,
+                    sum: 1500,
+                },
+                ede_codes: vec![22],
+                ..Default::default()
+            }],
+            resolvers: vec![DnsResolverStats {
+                server: "10.100.0.10".into(),
+                queries: 3,
+                timeouts: 1,
+                rcodes: [("SERVFAIL".to_string(), 2)].into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        let export = NfmReportOTLP::build_export(&report, 1);
+        let scopes = &export.resource_metrics[0].scope_metrics;
+        let find = |name: &str| {
+            scopes
+                .iter()
+                .find(|s| s.scope.as_ref().unwrap().name == name)
+                .unwrap()
+        };
+        let attr = |sm: &ScopeMetrics, key: &str| {
+            sm.scope
+                .as_ref()
+                .unwrap()
+                .attributes
+                .iter()
+                .find(|a| a.key == key)
+                .map(
+                    |a| match a.value.as_ref().unwrap().value.as_ref().unwrap() {
+                        Value::StringValue(s) => s.clone(),
+                        other => format!("{other:?}"),
+                    },
+                )
+        };
+        let lookup = find(SCOPE_NAME_DNS_LOOKUP);
+        assert_eq!(attr(lookup, "k8s.pod.name").as_deref(), Some("web"));
+        assert_eq!(attr(lookup, "dns.rcode").as_deref(), Some("SERVFAIL"));
+        assert_eq!(attr(lookup, "dns.ede_codes").as_deref(), Some("22"));
+        let names: Vec<_> = lookup.metrics.iter().map(|m| m.name.as_str()).collect();
+        assert!(names.contains(&"lookups") && names.contains(&"latency_us"));
+        let resolver = find(SCOPE_NAME_DNS_RESOLVER);
+        assert!(resolver.metrics.iter().any(|m| m.name == "rcode.SERVFAIL"));
+        assert!(!find(SCOPE_NAME_DNS_COUNTERS).metrics.is_empty());
+    }
 
     #[test]
     fn test_build_report_from_ec2_instance() {
@@ -620,6 +1026,71 @@ mod tests {
 
             assert_eq!(actual, expected, "index {}", i);
             assert!(expected.metrics.len() > 0, "index {}", i);
+        }
+    }
+}
+
+#[cfg(test)]
+mod size_measurement {
+    use super::*;
+    use std::io::Write;
+
+    fn sizes(report: &NfmReport) -> (usize, usize) {
+        sizes_layout(report, DnsOtlpLayout::PerLookup)
+    }
+
+    fn sizes_layout(report: &NfmReport, layout: DnsOtlpLayout) -> (usize, usize) {
+        let proto = NfmReportOTLP::build_export_with_layout(report, 1, layout).encode_to_vec();
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&proto).unwrap();
+        (proto.len(), enc.finish().unwrap().len())
+    }
+
+    /// Re-encodes logged reports with and without DNS. Set NFM_REPORT_LOGS to a list of agent logs.
+    #[test]
+    #[ignore]
+    fn measure_dns_payload_share() {
+        let files = std::env::var("NFM_REPORT_LOGS").unwrap();
+        println!("file,flows,dns_lookups,dns_resolvers,dns_served,proto_without,gzip_without,proto_with,gzip_with,gzip_with_names_mode,proto_per_origin,gzip_per_origin,origins");
+        for file in files.split(',') {
+            for line in std::fs::read_to_string(file).unwrap().lines() {
+                let Some(start) = line.find('{') else {
+                    continue;
+                };
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&line[start..]) else {
+                    continue;
+                };
+                let Some(r) = v.get("report") else { continue };
+                let Ok(mut report) = serde_json::from_value::<NfmReport>(r.clone()) else {
+                    continue;
+                };
+                let Some(dns) = report.dns_stats.clone() else {
+                    continue;
+                };
+                let (pw, gw) = sizes(&report);
+                let (pp, gp) = sizes_layout(&report, DnsOtlpLayout::PerOrigin);
+                let origins: std::collections::BTreeSet<_> =
+                    dns.lookups.iter().map(|e| &e.origin).collect();
+                // Approximates --dns-success-detail names: NOERROR entries lose answers and TTLs.
+                let mut names = dns.clone();
+                for e in names.lookups.iter_mut().filter(|e| e.rcode == "NOERROR") {
+                    e.answers.clear();
+                    e.ttl_min = None;
+                    e.ttl_max = None;
+                }
+                report.dns_stats = Some(names);
+                let (_, gn) = sizes(&report);
+                report.dns_stats = None;
+                let (po, go) = sizes(&report);
+                println!(
+                    "{file},{},{},{},{},{po},{go},{pw},{gw},{gn},{pp},{gp},{}",
+                    report.network_stats.len(),
+                    dns.lookups.len(),
+                    dns.resolvers.len(),
+                    dns.served.len(),
+                    origins.len()
+                );
+            }
         }
     }
 }

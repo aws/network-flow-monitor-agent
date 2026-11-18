@@ -28,6 +28,7 @@ use std::{fmt, str, time::Duration};
 use structured_logger::json::new_writer;
 
 use crate::events::{
+    dns::{aggregator::SuccessDetail, capture::DnsCapture},
     event_filter::EventFilter,
     event_filter_top_loss::EventFilterTopLoss,
     event_provider::EventProvider,
@@ -59,6 +60,22 @@ impl fmt::Display for OnOff {
         match self {
             OnOff::On => write!(f, "on"),
             OnOff::Off => write!(f, "off"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum DnsSuccessDetail {
+    Full,
+    Names,
+}
+
+impl From<DnsSuccessDetail> for SuccessDetail {
+    fn from(d: DnsSuccessDetail) -> Self {
+        match d {
+            DnsSuccessDetail::Full => SuccessDetail::Full,
+            DnsSuccessDetail::Names => SuccessDetail::Names,
         }
     }
 }
@@ -159,6 +176,39 @@ pub struct Options {
     /// BPF side ring buffer will be set to closest power-of-two value to this value (lesser & closest).
     #[clap(long = "max-sock-props")]
     max_sock_props: Option<u64>,
+
+    /// Capture DNS lookups per pod with cgroup_skb programs on the cgroup, and add them to reports.
+    #[clap(long = "dns-capture", default_value_t = OnOff::Off)]
+    dns_capture: OnOff,
+
+    /// Detail kept for successful DNS lookups: `full` keeps answers and TTLs, `names` aggregates
+    /// by name only. Failed lookups always keep full detail.
+    #[clap(long = "dns-success-detail", default_value = "full")]
+    dns_success_detail: DnsSuccessDetail,
+
+    /// Log the OTLP payload sent to the endpoint, as JSON (for debugging).
+    #[clap(long = "log-otlp-reports", default_value_t = OnOff::Off)]
+    log_otlp_reports: OnOff,
+
+    /// Size in MiB of the DNS capture ring buffer, shared by all CPUs. Must be a power of two.
+    #[clap(long = "dns-ringbuf-mb", default_value_t = 8, value_parser = parse_ringbuf_mb)]
+    dns_ringbuf_mb: u32,
+}
+
+fn parse_ringbuf_mb(s: &str) -> Result<u32, String> {
+    match s.parse::<u32>() {
+        Ok(v) if v.is_power_of_two() && v <= 1024 => Ok(v),
+        _ => Err(format!("{s} is not a power of two between 1 and 1024")),
+    }
+}
+
+/// The DNS ring buffer exists in the eBPF object even when capture is off, so it is kept at one
+/// page in that case.
+fn dns_ringbuf_bytes(opt: &Options) -> u32 {
+    match opt.dns_capture {
+        OnOff::On => opt.dns_ringbuf_mb * 1024 * 1024,
+        OnOff::Off => (unsafe { libc::sysconf(libc::_SC_PAGESIZE) }) as u32,
+    }
 }
 
 pub fn check_kernel_version() -> Result<(), anyhow::Error> {
@@ -230,16 +280,36 @@ pub fn on_load(opt: Options) -> Result<(), anyhow::Error> {
     info!(args:serde = opt; "Starting up");
 
     // Load NFM objects
-    let event_provider = match EventProviderEbpf::new(
+    let mut event_provider = match EventProviderEbpf::new(
         &opt.cgroup,
         opt.notrack_secs,
         opt.max_sock_props,
+        dns_ringbuf_bytes(&opt),
         SystemBootClock {},
     ) {
         Ok(prov) => prov,
         Err(e) => {
             return Err(e);
         }
+    };
+
+    // Attach DNS capture BEFORE dropping capabilities (perf buffers need CAP_PERFMON).
+    let dns_capture = match opt.dns_capture {
+        OnOff::On => {
+            match DnsCapture::start(
+                event_provider.ebpf_mut(),
+                &opt.cgroup,
+                dns_retention(&opt),
+                opt.dns_success_detail.into(),
+            ) {
+                Ok(capture) => Some(capture),
+                Err(e) => {
+                    error!("Failed to start DNS capture, continuing without it: {e:#}");
+                    None
+                }
+            }
+        }
+        OnOff::Off => None,
     };
 
     // Initialize NAT resolver BEFORE dropping capabilities (needs CAP_NET_ADMIN)
@@ -277,10 +347,16 @@ pub fn on_load(opt: Options) -> Result<(), anyhow::Error> {
         metadata_provider,
         host_stats_provider,
         k8s_metadata_collector,
+        dns_capture,
         opt,
     );
 
     Ok(())
+}
+
+/// How long cgroups and pods stay resolvable after they are deleted: one full publish interval.
+fn dns_retention(opt: &Options) -> Duration {
+    Duration::from_secs(opt.publish_secs + opt.jitter_secs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -292,6 +368,7 @@ fn do_work(
     mut metadata_provider: impl MultiMetadataProvider,
     mut host_stats_provider: impl HostStatsProvider,
     k8s_metadata_collector: Arc<KubernetesMetadataCollector>,
+    mut dns_capture: Option<DnsCapture>,
     opt: Options,
 ) {
     let memory_inspector = ProcessMemoryInspector::new();
@@ -378,6 +455,16 @@ fn do_work(
 
             host_stats_provider.set_network_devices(&metadata_provider.get_network_devices());
             report.set_host_stats(host_stats_provider.get_stats());
+
+            if let Some(dns) = dns_capture.as_mut() {
+                let stats = dns.take_stats(
+                    |uid| k8s_metadata_collector.get_pod_by_uid(uid),
+                    |ip| k8s_metadata_collector.get_dns_role_by_ip(ip),
+                );
+                k8s_metadata_collector.prune_deleted_pods(dns_retention(&opt));
+                info!(counters:serde = stats.counters; "DNS capture stats");
+                report.set_dns_stats(stats);
+            }
 
             if publisher.publish(&report) {
                 failed_reports_count = 0;
@@ -578,6 +665,10 @@ mod test {
             prometheus_workspace_id: "".to_string(),
             prometheus_region: "".to_string(),
             max_sock_props: None,
+            dns_capture: OnOff::Off,
+            dns_ringbuf_mb: 8,
+            dns_success_detail: DnsSuccessDetail::Full,
+            log_otlp_reports: OnOff::Off,
         }
     }
 
@@ -602,6 +693,10 @@ mod test {
             prometheus_workspace_id: String::new(),
             prometheus_region: String::new(),
             max_sock_props: None,
+            dns_capture: OnOff::Off,
+            dns_ringbuf_mb: 8,
+            dns_success_detail: DnsSuccessDetail::Full,
+            log_otlp_reports: OnOff::Off,
         }
     }
 
@@ -631,6 +726,7 @@ mod test {
                 metadata_provider_clone,
                 host_stats_provider_clone,
                 Arc::new(KubernetesMetadataCollector::new()),
+                None,
                 create_options(),
             );
         });

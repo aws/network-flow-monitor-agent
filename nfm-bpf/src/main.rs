@@ -10,6 +10,8 @@ use aya_ebpf::{
     programs::SockOpsContext,
 };
 
+mod dns;
+
 use nfm_common::{BpfControlConveyor, TcpSockOpsHandler, nfm_now_us};
 
 // The eBPF entry point.

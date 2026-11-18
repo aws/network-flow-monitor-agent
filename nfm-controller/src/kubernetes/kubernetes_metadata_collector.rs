@@ -36,10 +36,30 @@ pub struct PodInfo {
     pub service_name: String,
 }
 
+/// Pod identity indexed by UID, used to attribute traffic found through cgroup paths.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PodUidInfo {
+    pub name: String,
+    pub namespace: String,
+    /// `coredns` or `nodelocaldns` when the pod is a cluster DNS resolver.
+    pub dns_role: Option<&'static str>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PodUidEntry {
+    info: PodUidInfo,
+    /// Pod IP, unless the pod uses the host network.
+    ip: Option<IpAddr>,
+    deleted_at: Option<Instant>,
+}
+
+type PodUidMap = Arc<Mutex<HashMap<String, PodUidEntry>>>;
+
 pub struct KubernetesMetadataCollector {
     pub(crate) enriched_flows: AtomicU64,
     pub(crate) refresher_runtime: Arc<Mutex<Option<Runtime>>>,
     pub(crate) pod_info_arc: Arc<Mutex<HashMap<IpAddr, HashMap<i32, PodInfo>>>>,
+    pub(crate) pod_by_uid: PodUidMap,
 }
 
 impl Default for KubernetesMetadataCollector {
@@ -54,7 +74,80 @@ impl KubernetesMetadataCollector {
             enriched_flows: AtomicU64::new(0),
             refresher_runtime: Arc::new(Mutex::new(None)),
             pod_info_arc: Arc::new(Mutex::new(HashMap::new())),
+            pod_by_uid: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    fn dns_role(pod: &Pod) -> Option<&'static str> {
+        match pod.labels().get("k8s-app").map(String::as_str) {
+            Some("kube-dns") => Some("coredns"),
+            Some("node-local-dns") => Some("nodelocaldns"),
+            _ => None,
+        }
+    }
+
+    /// Keeps the UID index current. Deleted pods are kept until `prune_deleted_pods` so that
+    /// lookups made just before deletion can still be attributed.
+    fn handle_pod_uid_event(pod_event: &Result<Event<Pod>, watcher::Error>, uid_map: &PodUidMap) {
+        let Ok(event) = pod_event else {
+            return;
+        };
+        match event {
+            Event::Apply(pod) | Event::InitApply(pod) => {
+                if let Some(uid) = pod.uid() {
+                    uid_map.lock().unwrap().insert(
+                        uid,
+                        PodUidEntry {
+                            info: PodUidInfo {
+                                name: pod.name_any(),
+                                namespace: pod.namespace().unwrap_or_default(),
+                                dns_role: Self::dns_role(pod),
+                            },
+                            ip: pod
+                                .spec
+                                .as_ref()
+                                .is_none_or(|s| !s.host_network.unwrap_or(false))
+                                .then(|| Self::get_ip_from_pod(pod))
+                                .flatten(),
+                            deleted_at: None,
+                        },
+                    );
+                }
+            }
+            Event::Delete(pod) => {
+                if let Some(uid) = pod.uid() {
+                    if let Some(entry) = uid_map.lock().unwrap().get_mut(&uid) {
+                        entry.deleted_at = Some(Instant::now());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn get_pod_by_uid(&self, uid: &str) -> Option<PodUidInfo> {
+        self.pod_by_uid
+            .lock()
+            .unwrap()
+            .get(uid)
+            .map(|e| e.info.clone())
+    }
+
+    /// Role of a cluster DNS resolver pod with the given IP.
+    pub fn get_dns_role_by_ip(&self, ip: &IpAddr) -> Option<&'static str> {
+        self.pod_by_uid
+            .lock()
+            .unwrap()
+            .values()
+            .find(|e| e.ip.as_ref() == Some(ip) && e.info.dns_role.is_some())
+            .and_then(|e| e.info.dns_role)
+    }
+
+    pub fn prune_deleted_pods(&self, retention: std::time::Duration) {
+        self.pod_by_uid
+            .lock()
+            .unwrap()
+            .retain(|_, e| e.deleted_at.is_none_or(|t| t.elapsed() < retention));
     }
 
     /// Extract ip address from Pod object
@@ -291,10 +384,14 @@ impl KubernetesMetadataCollector {
     }
 
     /// Start a watcher for pod changes. This will run forever
-    async fn start_pod_watcher(pod_info: Arc<Mutex<HashMap<IpAddr, HashMap<i32, PodInfo>>>>) {
+    async fn start_pod_watcher(
+        pod_info: Arc<Mutex<HashMap<IpAddr, HashMap<i32, PodInfo>>>>,
+        pod_by_uid: PodUidMap,
+    ) {
         let pod_stream = Self::create_watcher_stream::<Pod>().await;
         pod_stream
             .for_each(|pod_event| async {
+                Self::handle_pod_uid_event(&pod_event, &pod_by_uid);
                 Self::handle_pod_event(pod_event, Arc::clone(&pod_info))
             })
             .await;
@@ -323,7 +420,10 @@ impl KubernetesMetadataCollector {
         }
         ensure_default_crypto_provider_exists();
         let runtime = runtime_guard.as_ref().unwrap();
-        runtime.spawn(Self::start_pod_watcher(Arc::clone(&self.pod_info_arc)));
+        runtime.spawn(Self::start_pod_watcher(
+            Arc::clone(&self.pod_info_arc),
+            Arc::clone(&self.pod_by_uid),
+        ));
         runtime.spawn(Self::start_endpoint_slice_watcher(Arc::clone(
             &self.pod_info_arc,
         )));
@@ -985,6 +1085,29 @@ mod tests {
         let pod_info = collector.pod_info_arc.lock().unwrap();
         assert!(!pod_info.is_empty());
         assert!(pod_info.iter().next().unwrap().1.len() == 1); // should only contain 1 port, no UDP
+    }
+
+    #[test]
+    fn test_pod_uid_index_keeps_deleted_pods_until_pruned() {
+        let collector = KubernetesMetadataCollector::new();
+        let mut pod = create_test_pod(IpAddr::from_str("192.168.1.2").unwrap());
+        pod.metadata.uid = Some("uid-1".into());
+        pod.metadata.labels = Some([("k8s-app".to_string(), "kube-dns".to_string())].into());
+
+        let apply = Ok(Event::Apply(pod.clone()));
+        KubernetesMetadataCollector::handle_pod_uid_event(&apply, &collector.pod_by_uid);
+        let info = collector.get_pod_by_uid("uid-1").unwrap();
+        assert_eq!(info.namespace, "default");
+        assert_eq!(info.dns_role, Some("coredns"));
+        let ip = IpAddr::from_str("192.168.1.2").unwrap();
+        assert_eq!(collector.get_dns_role_by_ip(&ip), Some("coredns"));
+
+        let delete = Ok(Event::Delete(pod));
+        KubernetesMetadataCollector::handle_pod_uid_event(&delete, &collector.pod_by_uid);
+        collector.prune_deleted_pods(std::time::Duration::from_secs(60));
+        assert!(collector.get_pod_by_uid("uid-1").is_some());
+        collector.prune_deleted_pods(std::time::Duration::ZERO);
+        assert!(collector.get_pod_by_uid("uid-1").is_none());
     }
 
     fn clone_resource_event<K>(event: &Result<Event<K>, Error>) -> Result<Event<K>, Error>

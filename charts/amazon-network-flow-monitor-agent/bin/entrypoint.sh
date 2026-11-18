@@ -58,11 +58,28 @@ if [[ "${LOG_REPORTS:-}" == "on" ]]; then
     PUBLISHING_ARGS+=("--log-reports" "on")
 fi
 
+# Per-pod DNS lookup capture
+DNS_ARGS=()
+if [[ "${DNS_CAPTURE:-}" == "on" ]]; then
+    DNS_ARGS+=("--dns-capture" "on")
+    if [[ -n "${DNS_RINGBUF_MB:-}" ]]; then
+        DNS_ARGS+=("--dns-ringbuf-mb" "$DNS_RINGBUF_MB")
+    fi
+    if [[ -n "${DNS_SUCCESS_DETAIL:-}" ]]; then
+        DNS_ARGS+=("--dns-success-detail" "$DNS_SUCCESS_DETAIL")
+    fi
+fi
+
+# Log the OTLP payload sent to the endpoint, for debugging
+if [[ "${LOG_OTLP_REPORTS:-}" == "on" ]]; then
+    PUBLISHING_ARGS+=("--log-otlp-reports" "on")
+fi
+
 # Amazon Managed Prometheus integration
 if [[ -n "${AMP_WORKSPACE_ID:-}" ]]; then
     PUBLISHING_ARGS+=("--prometheus-workspace-id" "${AMP_WORKSPACE_ID}")
 fi
 
-echo -e "Starting NetworkFlowMonitorAgent with:\n\tcgroup:${CGROUP_PATH}\n\tendpoint:${endpoint}\n\topen metrics config: ${OPEN_METRICS_ARGS[*]}\n\tpublishing: ${DISABLE_PUBLISHING:-false}"
-./nfm-agent --cgroup "$CGROUP_PATH" --endpoint-region "${region}" --endpoint "${endpoint}" -k on -n on "${OPEN_METRICS_ARGS[@]}" "${PUBLISHING_ARGS[@]}"
+echo -e "Starting NetworkFlowMonitorAgent with:\n\tcgroup:${CGROUP_PATH}\n\tendpoint:${endpoint}\n\topen metrics config: ${OPEN_METRICS_ARGS[*]}\n\tpublishing: ${DISABLE_PUBLISHING:-false}\n\tdns: ${DNS_ARGS[*]}"
+./nfm-agent --cgroup "$CGROUP_PATH" --endpoint-region "${region}" --endpoint "${endpoint}" -k on -n on "${OPEN_METRICS_ARGS[@]}" "${PUBLISHING_ARGS[@]}" "${DNS_ARGS[@]}"
 echo "Terminating NetworkFlowMonitorAgent"
