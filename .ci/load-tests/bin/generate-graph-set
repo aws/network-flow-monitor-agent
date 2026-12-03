@@ -61,7 +61,7 @@ def change_flag(series):
     if not pts:
         return ''
     floor = 0.05 * max(max(p, b) for p, b in pts)
-    changes = [0 if abs(p - b) <= floor else (p - b) / b * 100 for p, b in pts if b != 0]
+    changes = [0 if abs(p - b) <= floor else (p - b) / b * 100 for p, b in pts if abs(p - b) <= floor or b != 0]
     if not changes:
         return ''
     median = statistics.median(changes)
