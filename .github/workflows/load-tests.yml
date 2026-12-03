@@ -1,5 +1,6 @@
 # Unified load test workflow: builds agent, runs perf tests in parallel (one instance per
-# instance-type × TPS combination), then compares PR vs main results.
+# instance-type × TPS combination, running main's and the PR's agent in alternating blocks),
+# then compares PR vs main results.
 name: Load Tests
 
 permissions:
@@ -102,7 +103,7 @@ jobs:
           aws s3 cp .ci/load-tests/bin/bpftop "s3://${BUCKET}/${S3_PREFIX}/bpftop"
           aws s3 cp .ci/load-tests/configs/instance-config.json "s3://${BUCKET}/${S3_PREFIX}/instance-config.json"
 
-  # Run one perf test per (ref × instance_type × tps) combination
+  # Run one perf test per (instance_type × tps) combination, covering both refs
   perf-test:
     needs: [check-access, build]
     if: needs.check-access.outputs.has-access == 'true'
@@ -114,7 +115,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ref: [pr, main]
         instance_type:
           - m6a.xlarge
           - m6a.4xlarge
@@ -161,7 +161,7 @@ jobs:
               --instance-type "${{ matrix.instance_type }}" \
               --region "$REGION" \
               --instance-role "$INSTANCE_ROLE" \
-              --tags '[{Key=Name,Value=nfm-perf-${{ matrix.ref }}-${{ matrix.instance_type }}-${{ matrix.tps }}-${{ github.run_id }}},{Key=Purpose,Value=performance-testing}]' \
+              --tags '[{Key=Name,Value=nfm-perf-${{ matrix.instance_type }}-${{ matrix.tps }}-${{ github.run_id }}},{Key=Purpose,Value=performance-testing}]' \
               --retry)
 
             if .ci/common/scripts/wait-ssm.sh "$INSTANCE_ID" "$REGION" 180; then
@@ -187,7 +187,6 @@ jobs:
         run: |
           BUCKET="${{ secrets.PR_PERF_TEST_BUCKET }}"
           S3_PREFIX="load-tests/${{ github.run_id }}/${{ github.run_attempt }}"
-          REF="${{ matrix.ref }}"
 
           .ci/common/scripts/run-ssm.sh 600 "bash -c '
             set -e
@@ -203,18 +202,23 @@ jobs:
             yum install -y awscli sysstat iproute-tc bpftool tree gcc make perf
             mkdir -p /usr/tmp
             cd /usr/tmp
-            aws s3 cp s3://${BUCKET}/${S3_PREFIX}/${REF}-bundle.tgz ./bundle.tgz
+            aws s3 cp s3://${BUCKET}/${S3_PREFIX}/pr-bundle.tgz ./bundle.tgz
+            aws s3 cp s3://${BUCKET}/${S3_PREFIX}/main-bundle.tgz ./main-bundle.tgz
             aws s3 cp s3://${BUCKET}/${S3_PREFIX}/bpftop ./bpftop
-            mkdir -p bin
+            mkdir -p bin main-bin
             tar -xzf bundle.tgz --directory bin
+            # Only the agent comes from main: the scripts and tcp-tester are the PR ones.
+            tar -xzf main-bundle.tgz --directory main-bin network-flow-monitor-agent
             mv bpftop /usr/local/sbin/bpftop && chmod +x /usr/local/sbin/bpftop
-            mv bin/network-flow-monitor-agent /usr/local/sbin/ && chmod +x /usr/local/sbin/network-flow-monitor-agent
+            mv bin/network-flow-monitor-agent /usr/local/sbin/network-flow-monitor-agent-pr
+            mv main-bin/network-flow-monitor-agent /usr/local/sbin/network-flow-monitor-agent-main
+            chmod +x /usr/local/sbin/network-flow-monitor-agent-pr /usr/local/sbin/network-flow-monitor-agent-main
             mv bin/tcp-tester /usr/local/sbin/ && chmod +x /usr/local/sbin/tcp-tester
-            rm bundle.tgz
+            rm -r bundle.tgz main-bundle.tgz main-bin
             cd /usr/tmp && PATH=\$PATH:/usr/sbin:/sbin:/usr/local/sbin sudo --preserve-env bin/prepare-environment
           '"
 
-      - name: Run performance test (10 minutes)
+      - name: Run performance test (6 blocks of main and PR, about 9 minutes)
         run: |
           TPS="${{ matrix.tps }}"
           REGION="${{ secrets.PR_PERF_TEST_AWS_REGION }}"
@@ -223,7 +227,7 @@ jobs:
             set -e
             cd /usr/tmp
             export PATH=\$PATH:/usr/sbin:/sbin:/usr/local/sbin
-            sudo bin/perform-load-test ${TPS} 0 ${REGION} 600
+            sudo bin/perform-interleaved-load-test ${TPS} ${REGION}
           '"
 
       - name: Collect results to S3
@@ -231,17 +235,18 @@ jobs:
         run: |
           BUCKET="${{ secrets.PR_PERF_TEST_BUCKET }}"
           S3_PREFIX="load-tests/${{ github.run_id }}/${{ github.run_attempt }}"
-          REF="${{ matrix.ref }}"
           INSTANCE_TYPE="${{ matrix.instance_type }}"
           TPS="${{ matrix.tps }}"
 
           .ci/common/scripts/run-ssm.sh 120 "bash -c '
             set -e
             cd /usr/tmp
-            if [ -d results ]; then
-              tar -C results -czf results.tgz .
-              aws s3 cp results.tgz s3://${BUCKET}/${S3_PREFIX}/results/${REF}/${INSTANCE_TYPE}/${TPS}/results.tgz
-            fi
+            for ref in pr main; do
+              if [ -d results/\$ref ]; then
+                tar -C results/\$ref -czf results-\$ref.tgz .
+                aws s3 cp results-\$ref.tgz s3://${BUCKET}/${S3_PREFIX}/results/\$ref/${INSTANCE_TYPE}/${TPS}/results.tgz
+              fi
+            done
           '" || true
 
       - name: Terminate EC2 instance

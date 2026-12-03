@@ -1,0 +1,94 @@
+#!/bin/bash
+
+# Runs main's and the PR's agent in turn under one steady tcp-tester load, in blocks ordered
+# main, PR, PR, main, main, PR. Each block skips the agent's first 20 s, then measures 60 s.
+# Block n writes to results/<main|pr>/<TPS>/b<n>; generate-tps-report takes the median of the blocks.
+
+set -o errexit
+set -o pipefail
+set -o nounset
+
+source bin/set-env-vars
+
+if [[ $# -ne 2 ]]; then
+    log "Usage: $0 <TPS> <region>"
+    exit 1
+fi
+
+tps=$1
+region=$2
+warmup_secs=20
+measure_secs=60
+num_cpus=$(nproc)
+agent_prefix=/usr/local/sbin/network-flow-monitor-agent
+
+cleanup() {
+    pkill -f "bpftop|mpstat|pidstat|poll-|$agent_prefix|tcp-tester" 2>/dev/null || true
+}
+trap cleanup EXIT
+
+# run_time_ns only counts while BPF stats are enabled.
+sysctl -w kernel.bpf_stats_enabled=1
+bin/network-setup > /dev/null 2>&1
+bin/start-tcp-tester 8080 "$tps" 0 &
+sleep 15
+
+schedstat_ns() {
+    cat /proc/"$1"/task/*/schedstat | awk '{ns += $1} END {print ns}'
+}
+bpf_counters() {
+    bpftool prog show id "$1" --json | jq -r '"\(.run_time_ns) \(.run_cnt)"'
+}
+client_active_opens() {
+    ip netns exec nfm-perf-test-client awk '/^Tcp:/ && ++n == 2 {print $6}' /proc/net/snmp
+}
+
+run_block() {
+    local block=$1 ref=$2
+    local dir="$ref/$tps/b$block" agent="$agent_prefix-$ref"
+    mkdir -p "results/$dir"
+    log "Block $block: $ref agent"
+
+    AGENT_BIN=$agent bin/start-agent "$dir" "$region" &
+    local agent_job=$!
+    sleep $warmup_secs
+    local pid prog
+    pid=$(pgrep -f "^$agent ")
+    prog=$(bpftool prog show name nfm_sock_ops --json | jq -s 'flatten | map(.id) | max')
+
+    local t0 agent_ns0 opens0 bpf0 t1 agent_ns1 opens1 bpf1
+    t0=$(date +%s.%N); agent_ns0=$(schedstat_ns "$pid"); opens0=$(client_active_opens); bpf0=$(bpf_counters "$prog")
+    bin/start-monitoring "$dir" &
+    local monitoring_job=$!
+    sleep $measure_secs
+    t1=$(date +%s.%N); agent_ns1=$(schedstat_ns "$pid"); opens1=$(client_active_opens); bpf1=$(bpf_counters "$prog")
+    local status
+    status=$(grep -E '^(VmHWM|RssAnon):' /proc/"$pid"/status | awk '{printf "%s%s", sep, $2; sep = " "}')
+
+    pkill -f 'bpftop|mpstat|pidstat|poll-' || true
+    wait $monitoring_job || true
+    pkill -INT -f "^$agent " || true
+    for _ in {1..20}; do pgrep -f "^$agent " > /dev/null || break; sleep 0.5; done
+    pkill -KILL -f "^$agent " || true
+    wait $agent_job || true
+    while bpftool prog show id "$prog" > /dev/null 2>&1; do sleep 0.5; done
+
+    jq -n --argjson dt "$(awk "BEGIN {print $t1 - $t0}")" --argjson num_cpus "$num_cpus" \
+        --argjson agent_ns "$((agent_ns1 - agent_ns0))" --argjson opens "$((opens1 - opens0))" \
+        --arg bpf0 "$bpf0" --arg bpf1 "$bpf1" --arg status "$status" '
+        ($bpf0 | split(" ") | map(tonumber)) as $b0 | ($bpf1 | split(" ") | map(tonumber)) as $b1 |
+        ($status | split(" ") | map(tonumber)) as $s |
+        {dt: $dt,
+         agent_cpu_pct: ($agent_ns / 1e9 / $dt / $num_cpus * 100),
+         bpf_ns_per_run: (($b1[0] - $b0[0]) / ($b1[1] - $b0[1])),
+         bpf_cpu_pct: (($b1[0] - $b0[0]) / 1e9 / $dt / $num_cpus * 100),
+         agent_rss_hwm_kb: $s[0], agent_rss_anon_kb: $s[1],
+         connections_per_sec: ($opens / $dt)}' > "results/$dir/block.json"
+}
+
+block=0
+for ref in main pr pr main main pr; do
+    block=$((block + 1))
+    run_block $block $ref
+done
+log "Finished $block blocks at $tps TPS"

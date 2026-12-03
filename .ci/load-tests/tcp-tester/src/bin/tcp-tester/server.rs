@@ -14,7 +14,7 @@ async fn handle_client(mut stream: TcpStream, response_delay_ms: u64) {
         sleep(Duration::from_millis(response_delay_ms)).await;
     }
     stream.set_nodelay(true).unwrap();
-    let mut buffer = [0; 16384];
+    let mut buffer = [0; 512];
 
     loop {
         let n = match stream.read(&mut buffer).await {
@@ -37,17 +37,21 @@ async fn handle_client(mut stream: TcpStream, response_delay_ms: u64) {
     }
 }
 
-/// Starts a server that will return the received message to the client.
-pub async fn server(port: u16, response_delay_ms: u64) {
+/// Creates a server socket in the server netns, bound to the given port.
+pub fn bind(port: u16) -> TcpSocket {
     let namespace = NetNs::get(SERVER_NAMESPACE).unwrap();
     let server_address = format!("0.0.0.0:{}", port).parse().unwrap();
     let server_socket = namespace.run(|_| TcpSocket::new_v4().unwrap()).unwrap();
 
     server_socket.bind(server_address).unwrap();
     server_socket.set_reuseaddr(true).unwrap();
+    server_socket
+}
 
+/// Starts a server that will return the received message to the client.
+pub async fn server(server_socket: TcpSocket, response_delay_ms: u64) {
     let listener = server_socket.listen(1024).unwrap();
-    info!("Server listening on port {}", port);
+    info!("Server listening on {:?}", listener.local_addr());
 
     loop {
         debug!("waiting for connection...");

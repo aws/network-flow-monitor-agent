@@ -5,20 +5,37 @@ mod server;
 
 use clap::Parser;
 use log::info;
+use netns_rs::NetNs;
 use tokio::task::JoinSet;
 
-#[tokio::main]
-async fn main() {
+fn main() {
     env_logger::init();
 
     let params = cli::Params::parse();
+    // Bind the servers in the server netns, then keep the process in the client netns.
+    let server_sockets: Vec<_> = (0..params.servers)
+        .map(|i| server::bind(params.starting_port.wrapping_add(i.into())))
+        .collect();
+    NetNs::get(client::CLIENT_NAMESPACE)
+        .unwrap()
+        .enter()
+        .unwrap();
+
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(run(params, server_sockets));
+}
+
+async fn run(params: cli::Params, server_sockets: Vec<tokio::net::TcpSocket>) {
     let clients_per_server = 1u8;
     info!(params:serde, clients_per_server; "Starting tcp-tester");
 
     let mut tasks = JoinSet::new();
-    for i in 0..params.servers {
-        let port = params.starting_port.wrapping_add(i.into());
-        tasks.spawn(server::server(port, params.response_delay_ms));
+    for (i, server_socket) in server_sockets.into_iter().enumerate() {
+        let port = params.starting_port.wrapping_add(i as u16);
+        tasks.spawn(server::server(server_socket, params.response_delay_ms));
 
         for _ in 0..clients_per_server {
             info!("Spawning client");

@@ -144,9 +144,9 @@ for current_report in "$current_dir"/*_tps-report.json; do
     # Compare key metrics
     metrics=(
         "User CPU|.tps_report.sonar_agent_process.cpu_util_pct.avg"
-        "User+BPF CPU 1-Core p90|(.tps_report.sonar_bpf_program.cpu_util_pct.p90 + .tps_report.sonar_agent_process.cpu_util_pct.p90) * .tps_report.cpu_cores"
         "Memory|.tps_report.sonar_agent_process.resident_mem_kb.avg"
         "BPF CPU|.tps_report.sonar_bpf_program.cpu_util_pct.avg"
+        "BPF ns/run|.tps_report.block.bpf_ns_per_run // (.tps_report.sonar_bpf_program.runtime_us * 1000 / .tps_report.sonar_bpf_program.run_count)"
     )
 
     for metric_def in "${metrics[@]}"; do

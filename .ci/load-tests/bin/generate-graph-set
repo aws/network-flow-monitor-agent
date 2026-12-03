@@ -149,7 +149,7 @@ produce_graph(
 
 produce_graph(
     title=str.format('BPF microsecs per iteration avg ({})', run_id),
-    jquery='(.tps_report.sonar_bpf_program.runtime_us / .tps_report.sonar_bpf_program.run_count)',
+    jquery='(.tps_report.block.bpf_ns_per_run // (.tps_report.sonar_bpf_program.runtime_us * 1000 / .tps_report.sonar_bpf_program.run_count)) / 1000',
     y_label='µs',
     y_suffix='',
 )

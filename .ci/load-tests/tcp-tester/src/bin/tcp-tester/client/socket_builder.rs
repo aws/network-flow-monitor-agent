@@ -17,12 +17,9 @@ pub struct ClientSocketBuilder<T> {
 }
 
 // Initiates a TCP connection without traffic control.  Thus, the socket's traffic is not tracked
-// by a separate sock_ops program, nor rate-limited by tc.
-pub async fn connect_sans_tc(
-    netns: NetNs,
-    addr: SocketAddr,
-) -> Result<ConditionedTcpStream, ClientSocketError> {
-    let socket = netns.run(|_| TcpSocket::new_v4().unwrap())?;
+// by a separate sock_ops program, nor rate-limited by tc. The caller's thread is in the client netns.
+pub async fn connect_sans_tc(addr: SocketAddr) -> Result<ConditionedTcpStream, ClientSocketError> {
+    let socket = TcpSocket::new_v4()?;
     socket.set_reuseaddr(true)?;
     socket.set_reuseport(true)?;
     let stream = socket.connect(addr).await?;
