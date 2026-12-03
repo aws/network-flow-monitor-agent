@@ -14,14 +14,15 @@ results_dir=$1
 tps=$2
 dir="${BLOCK_DIR:-$results_dir/$tps}"
 
-# Interleaved runs keep one b<n> directory per block. Each block's CPU and BPF figures come from its
-# block.json, and every number in the report is the median over the blocks.
+# Interleaved runs keep one b<n> directory per block. Each block's CPU, BPF and peak memory figures come
+# from its block.json, and every number in the report is the median over the blocks.
 if [[ -z "${BLOCK_DIR:-}" ]] && compgen -G "$dir/b*/" > /dev/null; then
     for block_dir in "$dir"/b*/; do
         if report=$(BLOCK_DIR="$block_dir" "$0" "$results_dir" "$tps"); then
             jq --slurpfile b "$block_dir/block.json" '.tps_report
                 | .sonar_agent_process.cpu_util_pct.avg = $b[0].agent_cpu_pct
                 | .sonar_bpf_program.cpu_util_pct.avg = $b[0].bpf_cpu_pct
+                | .sonar_agent_process.resident_mem_kb.max = $b[0].agent_rss_hwm_kb
                 | .block = $b[0] | {tps_report: .}' <<< "$report"
         fi
     done | jq -se 'if length == 0 then error("no block reports") else . end | . as $r

@@ -49,7 +49,7 @@ get_metric() {
     local file="$1"
     local path="$2"
     local value=$(jq -r "$path // 0" "$file" 2>/dev/null || echo "0")
-    printf "%.3f" "$value" 2>/dev/null || echo "$value"
+    printf "%.6g" "$value" 2>/dev/null || echo "$value"
 }
 
 # Function to calculate percentage change (returns numeric value or N/A)
@@ -144,7 +144,7 @@ for current_report in "$current_dir"/*_tps-report.json; do
     # Compare key metrics
     metrics=(
         "User CPU|.tps_report.sonar_agent_process.cpu_util_pct.avg"
-        "Memory|.tps_report.sonar_agent_process.resident_mem_kb.avg"
+        "Memory|.tps_report.block.agent_rss_hwm_kb // .tps_report.sonar_agent_process.resident_mem_kb.avg"
         "BPF CPU|.tps_report.sonar_bpf_program.cpu_util_pct.avg"
         "BPF ns/run|.tps_report.block.bpf_ns_per_run // (.tps_report.sonar_bpf_program.runtime_us * 1000 / .tps_report.sonar_bpf_program.run_count)"
     )
