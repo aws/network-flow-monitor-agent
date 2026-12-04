@@ -1,0 +1,10 @@
+# Values that look like Helm template syntax must render as literal strings.
+additionalLabels:
+  team: "x{{ mul 6 7 }}"
+  "k{{ mul 2 3 }}": v
+podLabels:
+  team: "x{{ mul 6 7 }}"
+podAnnotations:
+  "k{{ mul 2 3 }}": "x{{ .Release.Name }}"
+nodeSelector:
+  node-role: "x{{ mul 6 7 }}"
