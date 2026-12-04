@@ -208,7 +208,7 @@ impl KubernetesMetadataCollector {
         mut pod_info_root_map: MutexGuard<'_, HashMap<IpAddr, HashMap<i32, PodInfo>>>,
     ) {
         let ports: Vec<i32> = Self::get_tcp_ports_from_endpoint_slice(&slice);
-        for endpoint in &slice.endpoints {
+        for endpoint in slice.endpoints.iter().flatten() {
             for address in &endpoint.addresses {
                 let pod_ip = match IpAddr::from_str(address) {
                     Ok(ip) => ip,
@@ -238,7 +238,7 @@ impl KubernetesMetadataCollector {
         mut pod_info: MutexGuard<'_, HashMap<IpAddr, HashMap<i32, PodInfo>>>,
     ) {
         let ports: Vec<i32> = Self::get_tcp_ports_from_endpoint_slice(&slice);
-        for endpoint in &slice.endpoints {
+        for endpoint in slice.endpoints.iter().flatten() {
             for address in &endpoint.addresses {
                 let pod_ip = match IpAddr::from_str(address) {
                     Ok(ip) => ip,
@@ -473,7 +473,7 @@ mod tests {
         },
         apimachinery::pkg::apis::meta::v1::OwnerReference,
     };
-    use kube::{api::ObjectMeta, core::ErrorResponse};
+    use kube::{api::ObjectMeta, core::Status};
 
     use super::*;
     use super::{KubernetesMetadataCollector, PodInfo};
@@ -898,7 +898,7 @@ mod tests {
                 ..Default::default()
             },
             address_type: "IPv4".to_string(),
-            endpoints,
+            endpoints: Some(endpoints),
             ports: Some(vec![
                 k8s_openapi::api::discovery::v1::EndpointPort {
                     name: Some("test-port".to_string()),
@@ -997,12 +997,9 @@ mod tests {
             Ok(Event::InitApply(pod)) => Ok(Event::InitApply(pod.clone())),
             Ok(Event::Init) => Ok(Event::Init),
             Ok(Event::InitDone) => Ok(Event::InitDone),
-            Err(_) => Err(watcher::Error::WatchError(ErrorResponse {
-                code: 404,
-                message: "1".to_string(),
-                reason: "2".to_string(),
-                status: "3".to_string(),
-            })),
+            Err(_) => Err(watcher::Error::WatchError(
+                Status::failure("1", "2").with_code(404).boxed(),
+            )),
         }
     }
 
@@ -1028,12 +1025,9 @@ mod tests {
             Ok(Event::Delete(pod.clone())),
             Ok(Event::Delete(pod2.clone())),
             Ok(Event::InitApply(pod2.clone())),
-            Err(watcher::Error::WatchError(ErrorResponse {
-                code: 404,
-                message: "1".to_string(),
-                reason: "2".to_string(),
-                status: "3".to_string(),
-            })),
+            Err(watcher::Error::WatchError(
+                Status::failure("1", "2").with_code(404).boxed(),
+            )),
             Ok(Event::Delete(pod2.clone())),
             Ok(Event::InitApply(pod.clone())),
             Ok(Event::Apply(pod2.clone())),
@@ -1059,12 +1053,9 @@ mod tests {
             Ok(Event::Delete(slice.clone())),
             Ok(Event::Delete(slice2.clone())),
             Ok(Event::InitApply(slice2.clone())),
-            Err(watcher::Error::WatchError(ErrorResponse {
-                code: 404,
-                message: "1".to_string(),
-                reason: "2".to_string(),
-                status: "3".to_string(),
-            })),
+            Err(watcher::Error::WatchError(
+                Status::failure("1", "2").with_code(404).boxed(),
+            )),
             Ok(Event::Delete(slice2.clone())),
             Ok(Event::InitApply(slice.clone())),
             Ok(Event::Apply(slice2.clone())),
