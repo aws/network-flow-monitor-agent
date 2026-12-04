@@ -67,7 +67,7 @@ calc_change_percent() {
 get_limit() {
     local inst_type="$1"
     local metric_name="$2"
-    local limits_file="instance-config.json"
+    local limits_file="$(dirname "$0")/../configs/instance-config.json"
 
     if [[ -f "$limits_file" ]]; then
         jq -r ".[\"$inst_type\"].limits[\"$metric_name\"] // null" "$limits_file" 2>/dev/null || echo "null"
@@ -144,6 +144,7 @@ for current_report in "$current_dir"/*_tps-report.json; do
     # Compare key metrics
     metrics=(
         "User CPU|.tps_report.sonar_agent_process.cpu_util_pct.avg"
+        "User+BPF CPU 1-Core p90|(.tps_report.sonar_bpf_program.cpu_util_pct.p90 + .tps_report.sonar_agent_process.cpu_util_pct.p90) * .tps_report.cpu_cores"
         "Memory|.tps_report.block.agent_rss_hwm_kb // .tps_report.sonar_agent_process.resident_mem_kb.avg"
         "BPF CPU|.tps_report.sonar_bpf_program.cpu_util_pct.avg"
         "BPF ns/run|.tps_report.block.bpf_ns_per_run // (.tps_report.sonar_bpf_program.runtime_us * 1000 / .tps_report.sonar_bpf_program.run_count)"
