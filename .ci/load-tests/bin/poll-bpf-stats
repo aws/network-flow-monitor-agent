@@ -12,19 +12,7 @@ do
     sleep 1
 done
 
-# Using awk we remove the trailing bytes indicator: "B".
-# Dynamically find field positions as bpftool format may vary
-if ! program_kb=$(sudo bpftool prog show name nfm_sock_ops | awk '
-    /memlock/ {
-        for(i=1; i<=NF; i++) {
-            if($i == "memlock") {
-                val = $(i+1);
-                sub(/B$/, "", val);
-                print val / 1024;
-                exit;
-            }
-        }
-    }'); then
+if ! program_kb=$(sudo bpftool prog show name nfm_sock_ops --json | jq '[.] | flatten | .[0].bytes_memlock / 1024'); then
     >&2 echo "[ERROR] Failed to get program memory from bpftool"
     >&2 sudo bpftool prog show name nfm_sock_ops
     exit 1

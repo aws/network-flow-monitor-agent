@@ -25,6 +25,10 @@ ip netns exec $(name client) sysctl -w net.ipv4.ip_forward=1
 ip netns exec $(name tcp-tester) sysctl -w net.ipv4.ip_forward=1
 ip netns exec $(name server) sysctl -w net.ipv4.ip_forward=1
 
+# Keep the client's connect() off ephemeral port search when TIME_WAIT fills.
+ip netns exec $(name client) sysctl -w net.ipv4.ip_local_port_range="1024 65535"
+ip netns exec $(name client) sysctl -w net.ipv4.tcp_tw_reuse=1
+
 ip netns exec $(name client) ip link set lo up
 ip netns exec $(name tcp-tester) ip link set lo up
 ip netns exec $(name server) ip link set lo up

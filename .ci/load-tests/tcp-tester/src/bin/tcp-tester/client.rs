@@ -26,7 +26,7 @@ use self::socket_builder::{connect_sans_tc, ClientSocketBuilder};
 use client_socket_error::ClientSocketError;
 use conditioned_tcp_stream::ConditionedTcpStream;
 
-static CLIENT_NAMESPACE: &str = "nfm-perf-test-client";
+pub static CLIENT_NAMESPACE: &str = "nfm-perf-test-client";
 static TCP_TESTER_NAMESPACE: &str = "nfm-perf-test-tcp-tester";
 
 /// Reads a file containing the configuration to be applied to all flows.
@@ -120,8 +120,8 @@ async fn run_client(
     cgroup_path: String,
     config_file_path: String,
 ) {
-    let client_namespace = NetNs::get(CLIENT_NAMESPACE).unwrap();
     let stream_result: Result<ConditionedTcpStream, ClientSocketError> = if enable_traffic_shaping {
+        let client_namespace = NetNs::get(CLIENT_NAMESPACE).unwrap();
         let mut bpf = setup_ebpf(cgroup_path);
         let map = bpf.map_mut("SOCKET_CONFIG").unwrap();
         let socket_config: HashMap<_, SocketKey, FlowConfig> = HashMap::try_from(map).unwrap();
@@ -129,7 +129,7 @@ async fn run_client(
         let config = get_config_from_file(config_file_path);
         socket_builder.connect(addr, config, config).await
     } else {
-        connect_sans_tc(client_namespace, addr).await
+        connect_sans_tc(addr).await
     };
 
     match stream_result {
