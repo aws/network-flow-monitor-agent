@@ -64,8 +64,8 @@ env_logger = "0.10"
 flate2 = "1.0"
 futures = "0.3"
 hashbrown = "0.15"
-k8s-openapi = { version = "0.24", features = ["latest"] }
-kube = { version = "0.99", features = [
+k8s-openapi = { version = "0.28", features = ["latest"] }
+kube = { version = "4.2.1", features = [
     "runtime",
     "derive",
     "rustls-tls",

@@ -59,7 +59,7 @@ which bpftop || handle_error "bpftop not found in PATH: $PATH"
 
 grep CONFIG_BPF_SYSCALL=y /boot/config-$(uname -r) || handle_error 'BPF syscalls not enabled'
 grep CONFIG_CGROUP_BPF=y /boot/config-$(uname -r) || handle_error 'BPF cgroups not enabled'
-/usr/sbin/bpftool feature | grep 'sock_ops is available' || handle_error 'BPF sock_ops not enabled'
+bpftool feature | grep 'sock_ops is available' || handle_error 'BPF sock_ops not enabled'
 log "✅ BPF features are OK"
 mount | grep cgroup2 | \
     awk '{if ($3 != "/sys/fs/cgroup") {printf "[WARN] Note the atypical cgroup mount point: "$3"\n"}}' \
