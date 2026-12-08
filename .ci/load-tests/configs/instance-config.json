@@ -1,50 +1,50 @@
 {
   "m6a.xlarge": {
     "limits": {
-      "User CPU": 2.5,
-      "User+BPF CPU 1-Core p90": 20.0,
-      "Memory": 35000,
-      "BPF CPU": 5.0
+      "User CPU": 0.2,
+      "User+BPF CPU 1-Core p90": 10.0,
+      "Memory": 30000,
+      "BPF CPU": 2.0
     }
   },
   "m6a.4xlarge": {
     "limits": {
-      "User CPU": 2.5,
-      "User+BPF CPU 1-Core p90": 30.0,
-      "Memory": 40000,
-      "BPF CPU": 4.0
+      "User CPU": 0.2,
+      "User+BPF CPU 1-Core p90": 15.0,
+      "Memory": 35000,
+      "BPF CPU": 1.5
     }
   },
   "m6a.8xlarge": {
     "limits": {
-      "User CPU": 2.5,
-      "User+BPF CPU 1-Core p90": 40.0,
-      "Memory": 45000,
-      "BPF CPU": 3.0
+      "User CPU": 0.2,
+      "User+BPF CPU 1-Core p90": 20.0,
+      "Memory": 40000,
+      "BPF CPU": 0.8
     }
   },
   "m6a.16xlarge": {
     "limits": {
-      "User CPU": 2.5,
-      "User+BPF CPU 1-Core p90": 60.0,
-      "Memory": 65000,
-      "BPF CPU": 2.5
+      "User CPU": 0.2,
+      "User+BPF CPU 1-Core p90": 30.0,
+      "Memory": 50000,
+      "BPF CPU": 0.7
     }
   },
   "m6a.24xlarge": {
     "limits": {
-      "User CPU": 2.5,
-      "User+BPF CPU 1-Core p90": 80.0,
-      "Memory": 80000,
-      "BPF CPU": 3.0
+      "User CPU": 0.2,
+      "User+BPF CPU 1-Core p90": 50.0,
+      "Memory": 60000,
+      "BPF CPU": 0.6
     }
   },
   "m6a.48xlarge": {
     "limits": {
-      "User CPU": 2.5,
-      "User+BPF CPU 1-Core p90": 100.0,
-      "Memory": 85000,
-      "BPF CPU": 1.5
+      "User CPU": 0.2,
+      "User+BPF CPU 1-Core p90": 60.0,
+      "Memory": 70000,
+      "BPF CPU": 0.5
     }
   }
 }
