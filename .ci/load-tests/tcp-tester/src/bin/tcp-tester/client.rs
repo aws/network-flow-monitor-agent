@@ -7,8 +7,10 @@ use aya::util::KernelVersion;
 
 use anyhow::Context;
 use aya::maps::HashMap;
-use aya::programs::tc::{self as tc, TcAttachOptions};
-use aya::programs::{CgroupAttachMode, LinkOrder, SchedClassifier, SockOps, TcAttachType};
+use aya::programs::tc;
+use aya::programs::{
+    CgroupAttachMode, LinkOrder, SchedClassifier, SockOps, TcAttach, TcAttachType,
+};
 use aya::Ebpf;
 use log::{debug, error, info};
 use netns_rs::NetNs;
@@ -53,8 +55,8 @@ fn setup_ebpf(cgroup_path: String) -> Ebpf {
     let namespace = NetNs::get(TCP_TESTER_NAMESPACE).unwrap();
     namespace
         .run(|_| {
-            let _ = tc::qdisc_add_clsact("i2");
-            let _ = tc::qdisc_add_clsact("i3");
+            let _ = tc::qdisc_add_clsact(c"i2");
+            let _ = tc::qdisc_add_clsact(c"i3");
 
             let program: &mut SchedClassifier = bpf
                 .program_mut("tcp_tester_tc_egress")
@@ -65,17 +67,21 @@ fn setup_ebpf(cgroup_path: String) -> Ebpf {
             program.load().unwrap();
 
             program
-                .attach_with_options(
-                    "i2",
-                    TcAttachType::Egress,
-                    TcAttachOptions::TcxOrder(LinkOrder::default()),
+                .attach(
+                    c"i2",
+                    TcAttach::Tcx {
+                        attach_type: TcAttachType::Egress,
+                        order: LinkOrder::default(),
+                    },
                 )
                 .unwrap();
             program
-                .attach_with_options(
-                    "i3",
-                    TcAttachType::Ingress,
-                    TcAttachOptions::TcxOrder(LinkOrder::default()),
+                .attach(
+                    c"i3",
+                    TcAttach::Tcx {
+                        attach_type: TcAttachType::Ingress,
+                        order: LinkOrder::default(),
+                    },
                 )
                 .unwrap();
         })

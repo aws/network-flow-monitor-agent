@@ -9,11 +9,10 @@ publish = false
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-aya-ebpf = "0.1"
-aya-log-ebpf = "0.1"
-aya-log-common = "0.1"
+aya-ebpf = "0.3"
+aya-log-ebpf = "0.3"
 
-network-types = "0.0.4"
+network-types = "0.2"
 tcp-tester-common = { path = "../tcp-tester-common", default-features = false, features=["bpf"] }
 
 [[bin]]

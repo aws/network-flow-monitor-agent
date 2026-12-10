@@ -10,7 +10,7 @@ pub fn ensure_default_crypto_provider_exists() {
         }
         None => {
             debug!("No crypto provider exists for the process, creating one.");
-            let default_provider = rustls::crypto::ring::default_provider();
+            let default_provider = rustls::crypto::aws_lc_rs::default_provider();
             rustls::crypto::CryptoProvider::install_default(default_provider)
                 .expect("Crypto Provider is empty");
         }

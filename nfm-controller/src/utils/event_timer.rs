@@ -4,7 +4,7 @@
 use crate::utils::Clock;
 
 use log::debug;
-use rand::Rng;
+use rand::RngExt;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::sync::{
@@ -130,7 +130,7 @@ impl PeriodicEvent {
      */
     fn choose_next_invocation(&mut self, now_us: u64) {
         let rand_jitter: u64 = if self.jitter_us > 0 {
-            rand::thread_rng().gen_range(0..self.jitter_us * 2)
+            rand::rng().random_range(0..self.jitter_us * 2)
         } else {
             0
         };
