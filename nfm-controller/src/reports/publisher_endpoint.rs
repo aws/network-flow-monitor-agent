@@ -62,6 +62,7 @@ where
         compression: ReportCompression,
         proxy: String,
     ) -> Self {
+        crate::utils::crypto::ensure_default_crypto_provider_exists();
         let mut builder = Client::builder().use_rustls_tls();
 
         if !proxy.is_empty() {
