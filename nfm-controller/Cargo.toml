@@ -87,11 +87,9 @@ tokio-stream = { version = "0.1", optional = true }
 procfs = "0.18"
 prost = "0.14"
 rand = "0.10"
-# shortcut: held at 0.12; 0.13 (rustls + aws-lc-rs + platform verifier) raised agent user CPU
-# by about 25% in the PR load tests (#145). Move to 0.13 once that is understood and fixed.
-reqwest = { version = "0.12", features = [
+reqwest = { version = "0.13", features = [
     "blocking",
-    "rustls-tls-native-roots",
+    "rustls",
 ], default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0.157"
