@@ -62,7 +62,11 @@ jobs:
           ref: ${{ matrix.git-ref }}
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: actions-rs/toolchain@v1
+        with:
+          profile: minimal
+          toolchain: stable
+          override: true
 
       # Inlined rather than calling .ci/common/scripts/install-bpf-linker.sh: this job also
       # builds against the main-branch ref, which won't have that script until this merges.
