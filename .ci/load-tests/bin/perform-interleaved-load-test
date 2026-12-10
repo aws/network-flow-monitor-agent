@@ -60,7 +60,16 @@ run_block() {
     t0=$(date +%s.%N); agent_ns0=$(schedstat_ns "$pid"); opens0=$(client_active_opens); bpf0=$(bpf_counters "$prog")
     bin/start-monitoring "$dir" &
     local monitoring_job=$!
+    # perf bisect: profile the agent during the measured window
+    perf record -F 999 -g -p "$pid" -o "results/$dir/perf.data" -- sleep $((measure_secs - 5)) > "results/$dir/perf-record.log" 2>&1 &
+    local perf_job=$!
     sleep $measure_secs
+    wait $perf_job || true
+    perf report -i "results/$dir/perf.data" --stdio --no-children --sort comm,dso,sym --percent-limit 0.3 > "results/$dir/perf-flat.txt" 2>&1 || true
+    perf report -i "results/$dir/perf.data" --stdio --no-children --sort comm --percent-limit 0.1 -g none > "results/$dir/perf-threads.txt" 2>&1 || true
+    perf report -i "results/$dir/perf.data" --stdio --children --sort sym --percent-limit 2 -g caller,0.5,callee --max-stack 40 > "results/$dir/perf-children.txt" 2>&1 || true
+    perf script -i "results/$dir/perf.data" -F comm,tid,ip,sym --no-inline 2>/dev/null | gzip > "results/$dir/perf-script.txt.gz" || true
+    rm -f "results/$dir/perf.data"
     t1=$(date +%s.%N); agent_ns1=$(schedstat_ns "$pid"); opens1=$(client_active_opens); bpf1=$(bpf_counters "$prog")
     local status
     status=$(grep -E '^(VmHWM|RssAnon):' /proc/"$pid"/status | awk '{printf "%s%s", sep, $2; sep = " "}')
