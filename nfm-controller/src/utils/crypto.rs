@@ -23,13 +23,10 @@ pub fn ensure_default_crypto_provider_exists() {
 /// for random bytes, it seeds its DRBG tree from CPU jitter entropy, which costs about 30 ms of
 /// CPU. Doing it at startup keeps that one-time cost out of the first report publish.
 pub fn warm_up_tls_rng() {
-    if rustls::crypto::aws_lc_rs::default_provider()
+    // A failure here is not fatal: the handshake that needs random bytes would report it.
+    let _ = rustls::crypto::aws_lc_rs::default_provider()
         .secure_random
-        .fill(&mut [0u8; 1])
-        .is_err()
-    {
-        debug!("Failed to warm up the TLS random number generator");
-    }
+        .fill(&mut [0u8; 1]);
 }
 
 #[cfg(test)]
