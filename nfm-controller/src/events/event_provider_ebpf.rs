@@ -65,11 +65,11 @@ fn instantiate_ebpf_object(
     info!(sock_props_max_entries, sock_stats_max_entries, ringbuf_size; "Loading eBPF program");
     EbpfLoader::new()
         .verifier_log_level(VerifierLogLevel::VERBOSE | VerifierLogLevel::STATS)
-        .map_max_entries(
+        .set_max_entries(
             NFM_SK_STATS_MAP_NAME,
             sock_stats_max_entries.try_into().unwrap(),
         )
-        .map_max_entries(NFM_SK_PROPS_RB_MAP_NAME, ringbuf_size)
+        .set_max_entries(NFM_SK_PROPS_RB_MAP_NAME, ringbuf_size)
         .load(ebpf_bytes)
         .context("Failed to parse eBPF program")
 }
@@ -337,7 +337,7 @@ impl<C: Clock> EventProviderEbpf<C> {
 
     fn send_control_data(&mut self) {
         self.ebpf_control_map
-            .set(0, &self.ebpf_control_data, BPF_ANY.into())
+            .set(0, self.ebpf_control_data, BPF_ANY.into())
             .unwrap_or_else(|e| panic!("Failed to write control data: {e:?}"))
     }
 
