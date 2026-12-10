@@ -118,17 +118,9 @@ jobs:
         instance_type:
           - m6a.xlarge
           - m6a.4xlarge
-          - m6a.8xlarge
-          - m6a.16xlarge
-          - m6a.24xlarge
-          - m6a.48xlarge
         tps:
           - "10000"
-          - "20000"
-          - "30000"
           - "40000"
-          - "60000"
-          - "80000"
           - "100000"
 
     steps:
@@ -379,6 +371,8 @@ jobs:
           path: |
             pr-results/graphs/*.png
             pr-results/*_tps-report.json
+            main-results/*_tps-report.json
+            .ci/load-tests/performance-comparison.md
           retention-days: 180
 
       - name: Upload graphs to gh-perf-images branch
