@@ -193,6 +193,21 @@ pub fn get_interface_ips(iface_name: &str) -> Result<Vec<IpAddr>, Box<dyn std::e
     Ok(ip_addresses)
 }
 
+/// All non-loopback, non-link-local IP addresses of the host's own interfaces.
+pub fn get_host_ips() -> Vec<IpAddr> {
+    InterfaceFilter::new()
+        .v4()
+        .v6()
+        .get()
+        .map(|ifaces| {
+            ifaces
+                .filter_map(|iface| iface.address.ip_addr())
+                .filter(|ip| !ip.is_loopback() && !ip.is_link_local())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Get pod information for an interface
 pub fn get_pod_info_from_iface(
     interface_name: &str,
