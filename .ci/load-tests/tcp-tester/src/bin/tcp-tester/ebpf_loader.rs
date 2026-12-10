@@ -14,12 +14,8 @@ pub fn load_ebpf_program() -> Result<Ebpf, String> {
             };
             // aya-log 0.4 no longer drains its ring buffer itself, so poll it here.
             // SAFETY: the logger owns its map FD, and flushing neither closes nor replaces it.
-            let mut logger = unsafe {
-                tokio::io::unix::AsyncFd::register_with_interest(
-                    logger,
-                    tokio::io::Interest::READABLE,
-                )
-            }
+            let mut logger =
+                tokio::io::unix::AsyncFd::with_interest(logger, tokio::io::Interest::READABLE)
             .expect("failed to register eBPF logger");
             tokio::spawn(async move {
                 loop {
