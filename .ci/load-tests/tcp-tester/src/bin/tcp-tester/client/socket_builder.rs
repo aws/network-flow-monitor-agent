@@ -1,6 +1,6 @@
+use std::borrow::BorrowMut;
 use std::net::SocketAddr;
 use std::os::fd::AsFd;
-use std::{borrow::BorrowMut, os::fd::AsRawFd};
 
 use aya::maps::{HashMap, MapData};
 use netns_rs::NetNs;
@@ -48,18 +48,22 @@ where
         let clone_fd = fd.try_clone_to_owned()?;
 
         // Add the configurations of the ingress/egress
-        match sockopt::getsockopt(clone_fd.as_raw_fd(), os::SoCookie) {
+        match sockopt::getsockopt(&clone_fd, os::SoCookie) {
             Ok(cookie) => {
                 println!("Socket cookie: {}", cookie);
                 self.socket_config
                     .insert(
-                        SocketKey::new(cookie, Direction::INGRESS),
-                        ingress_config,
+                        &SocketKey::new(cookie, Direction::INGRESS),
+                        &ingress_config,
                         0,
                     )
                     .unwrap();
                 self.socket_config
-                    .insert(SocketKey::new(cookie, Direction::EGRESS), egress_config, 0)
+                    .insert(
+                        &SocketKey::new(cookie, Direction::EGRESS),
+                        &egress_config,
+                        0,
+                    )
                     .unwrap();
             }
             Err(error) => return Err(ClientSocketError::SocketError(error)),

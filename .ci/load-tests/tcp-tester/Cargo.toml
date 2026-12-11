@@ -11,21 +11,21 @@ publish = false
 [dependencies]
 anyhow = "1"
 tokio = { version = "1", features = ["full"] }
-nix = "0.23"
+nix = { version = "0.32", features = ["socket"] }
 libc = "0.2"
-netns-rs = "0.1.0"
-env_logger = "0.10"
+netns-rs = "0.2"
+env_logger = "0.11"
 log = { version = "0.4", features = ["kv", "kv_serde"] }
 clap = { version = "4.1", features = ["derive"] }
 rand = "0.10.0"
 serde = { version = "*", features = ["derive"] }
 serde_json = "*"
 
-aya = { package = "aya", version = "0.13", features = ["async_tokio"] }
-aya-log = { package = "aya-log", version = "0.2" }
+aya = { package = "aya", version = "0.16" }
+aya-log = { package = "aya-log", version = "0.4" }
 
 tcp-tester-common = { path = "../tcp-tester-common", default-features = false, features = ["user"] }
 
 [build-dependencies]
-cargo_metadata = "0.19"
-which = { version = "6.0.0", default-features = false }
+cargo_metadata = "0.23"
+which = { version = "8.0", default-features = false, features = ["real-sys"] }

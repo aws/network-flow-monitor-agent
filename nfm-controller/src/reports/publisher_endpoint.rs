@@ -62,6 +62,7 @@ where
         compression: ReportCompression,
         proxy: String,
     ) -> Self {
+        crate::utils::crypto::warm_up_tls_rng();
         let mut builder = Client::builder().use_rustls_tls();
 
         if !proxy.is_empty() {
@@ -240,7 +241,7 @@ mod tests {
     use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
     use prost::Message;
     use rand::rngs::ThreadRng;
-    use rand::{Rng, RngCore};
+    use rand::{Rng, RngExt};
     use std::collections::HashSet;
     use std::io::Read;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -605,7 +606,7 @@ mod tests {
         let mut report = NfmReport::new();
         let mut aggregated_results = vec![];
 
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         for flow_idx in 0..num_flows {
             let context = SockContext {
                 is_client: true,
@@ -774,29 +775,29 @@ mod tests {
     fn rand_ipv6(rng: &mut ThreadRng) -> [u8; 16] {
         let mut bytes = [0; 16];
         for i in 0..bytes.len() / 2 {
-            bytes[i] = rng.gen();
+            bytes[i] = rng.random();
         }
 
         bytes
     }
 
     fn rand_service_port(rng: &mut ThreadRng) -> u16 {
-        rng.gen_range(1..100)
+        rng.random_range(1..100)
     }
 
     fn rand_cxn_count(rng: &mut ThreadRng) -> u32 {
-        rng.gen_range(0..1000000)
+        rng.random_range(0..1000000)
     }
 
     fn rand_duration_us(rng: &mut ThreadRng) -> u32 {
-        rng.gen_range(0..1000000)
+        rng.random_range(0..1000000)
     }
 
     fn rand_retrans_count(rng: &mut ThreadRng) -> u32 {
-        rng.gen_range(0..1000000)
+        rng.random_range(0..1000000)
     }
 
     fn rand_byte_segment_count(rng: &mut ThreadRng) -> u64 {
-        rng.gen_range(0..10_000_000_000)
+        rng.random_range(0..10_000_000_000)
     }
 }

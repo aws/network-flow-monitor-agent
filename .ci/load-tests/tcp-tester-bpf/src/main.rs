@@ -13,6 +13,7 @@ use aya_ebpf::{
         BPF_SOCK_OPS_STATE_CB_FLAG,
 
         bpf_sock_ops,
+        __sk_buff,
 
     },
     helpers::{
@@ -23,16 +24,12 @@ use aya_ebpf::{
     EbpfContext,
 };
 use aya_log_ebpf::info;
-use aya_log_ebpf::WriteToBuf;
-use aya_log_ebpf::macro_support::DefaultFormatter;
-use aya_log_common::Argument;
 use network_types::{
     eth::{EthHdr, EtherType},
     ip::{Ipv4Hdr, IpProto},
     tcp::TcpHdr,
 };
 use tcp_tester_common::{FlowKey, SocketKey, Direction, FlowConfig, DelayConditioner, DropPacketConditioner, Selector, Conditioner};
-use core::num::{NonZeroUsize, TryFromIntError};
 
 
 // "documentation" on map race conditions if not using BPF_F_NO_PREALLOC
@@ -104,9 +101,10 @@ impl TcpState {
     }
 }
 
-impl WriteToBuf for &TcpState {
-    fn write(self, buf: &mut [u8]) -> Option<NonZeroUsize> {
-        let state_str = match self {
+// aya-log 0.3 seals its `Argument` trait, so log states as plain strings.
+impl TcpState {
+    fn as_str(&self) -> &'static str {
+        match self {
             TcpState::TCP_ESTABLISHED => "TCP_ESTABLISHED",
             TcpState::TCP_SYN_SENT => "TCP_SYN_SENT",
             TcpState::TCP_SYN_RECV => "TCP_SYN_RECV",
@@ -119,37 +117,9 @@ impl WriteToBuf for &TcpState {
             TcpState::TCP_LISTEN => "TCP_LISTEN",
             TcpState::TCP_CLOSING => "TCP_CLOSING",
             TcpState::TCP_NEW_SYN_RECV => "TCP_NEW_SYN_RECV",
-        };
-
-        let wire_len: u16 = match state_str.len().try_into() {
-            Ok(wire_len) => Some(wire_len),
-            Err(TryFromIntError { .. }) => None,
-        }?;
-        let mut size = 0;
-        macro_rules! copy_from_slice {
-            ($value:expr) => {{
-                let buf = buf.get_mut(size..(size + $value.len()))?;
-                buf.copy_from_slice($value);
-                size += $value.len();
-            }};
         }
-
-        let tag = Argument::Str.into();
-
-        copy_from_slice!(&[tag]);
-        copy_from_slice!(&wire_len.to_ne_bytes());
-        copy_from_slice!(state_str.as_bytes());
-        NonZeroUsize::new(size)
     }
 }
-
-impl WriteToBuf for TcpState {
-    fn write(self, buf: &mut [u8]) -> Option<NonZeroUsize> {
-        WriteToBuf::write(&self, buf)
-    }
-}
-
-impl DefaultFormatter for &TcpState {}
 
 
 #[classifier]
@@ -237,7 +207,7 @@ fn handle_sockops(ctx: SockOpsContext) -> Option<u32> {
 
             let old_state = TcpState::from(old)?;
             let new_state = TcpState::from(new)?;
-            info!(&ctx, "old: {}, new: {}, seq: {}", &old_state, &new_state, nxt_seq);
+            info!(&ctx, "old: {}, new: {}, seq: {}", old_state.as_str(), new_state.as_str(), nxt_seq);
 
             if new_state == TcpState::TCP_CLOSE {
                 let egress_key = get_flow_key(&ctx);
@@ -263,23 +233,23 @@ fn get_config(key: FlowKey) -> Option<*mut FlowState> {
 fn try_tc_egress(ctx: TcContext) -> Result<i32, ()> {
     // TODO: consider getting flow fields from `ctx.skbuff`, rather than parsing, if possible.
     let ethhdr: EthHdr = ctx.load(0).map_err(|_| ())?;
-    match ethhdr.ether_type {
-        EtherType::Ipv4 => {}
+    match ethhdr.ether_type() {
+        Ok(EtherType::Ipv4) => {}
         _ => return Ok(TC_ACT_PIPE),
     }
 
     let ipv4hdr: Ipv4Hdr = ctx.load(EthHdr::LEN).map_err(|_| ())?;
-    let sip = u32::from_be(ipv4hdr.src_addr);
-    let dip = u32::from_be(ipv4hdr.dst_addr);
+    let sip = u32::from_be_bytes(ipv4hdr.src_addr);
+    let dip = u32::from_be_bytes(ipv4hdr.dst_addr);
 
-    match ipv4hdr.proto {
-        IpProto::Tcp => {}
+    match ipv4hdr.proto() {
+        Ok(IpProto::Tcp) => {}
         _ => return Ok(TC_ACT_PIPE),
     }
     let tcphdr: TcpHdr = ctx.load(EthHdr::LEN + Ipv4Hdr::LEN).map_err(|_| ())?;
 
-    let sport = u16::from_be(tcphdr.source);
-    let dport = u16::from_be(tcphdr.dest);
+    let sport = u16::from_be_bytes(tcphdr.source);
+    let dport = u16::from_be_bytes(tcphdr.dest);
 
     let key = FlowKey {
         sip,
@@ -289,7 +259,7 @@ fn try_tc_egress(ctx: TcContext) -> Result<i32, ()> {
     };
 
     let action = if let Some(state) = get_config(key) {
-        let tcp_seq = u32::from_be(tcphdr.seq);
+        let tcp_seq = u32::from_be_bytes(tcphdr.seq);
         let start_seq = unsafe { &mut (*state).start_seq };
 
         // Store the first sequence number we see so we can reference an offset from that.
@@ -303,7 +273,7 @@ fn try_tc_egress(ctx: TcContext) -> Result<i32, ()> {
         let conditioner = unsafe { &mut (*state).config.conditioner };
         match conditioner {
             Conditioner::Classify(classify) => {
-                unsafe { (*ctx.skb.skb).tc_classid = classify.classid };
+                unsafe { (*(ctx.as_ptr() as *mut __sk_buff)).tc_classid = classify.classid };
                 TC_ACT_PIPE
             },
             Conditioner::DropPacket(drop) => {
@@ -331,7 +301,7 @@ fn try_tc_egress(ctx: TcContext) -> Result<i32, ()> {
 
                 let tstamp = ts + delay.offset + (jitter) as u64;
 
-                unsafe { (*ctx.skb.skb).tstamp = tstamp };
+                unsafe { (*(ctx.as_ptr() as *mut __sk_buff)).tstamp = tstamp };
                 TC_ACT_PIPE
             }
         }

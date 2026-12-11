@@ -11,7 +11,7 @@ publish = false
 [dependencies]
 
 # Only include aya as a dependency when building for userspace
-aya = { package = "aya", version = "0.13", optional = true }
+aya = { package = "aya", version = "0.16", optional = true }
 serde = { version = "*", features = ["derive"], optional = true }
 
 

@@ -41,6 +41,7 @@ where
         clock: C,
         proxy: String,
     ) -> Self {
+        crate::utils::crypto::warm_up_tls_rng();
         let mut builder = Client::builder().use_rustls_tls();
 
         if !proxy.is_empty() {

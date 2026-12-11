@@ -5,8 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
-aya-ebpf = "0.1"
-aya-log-common = "0.1"
+aya-ebpf = "0.3"
 nfm-common = { path = "../nfm-common", features = ["bpf"] }
 
 [[bin]]
