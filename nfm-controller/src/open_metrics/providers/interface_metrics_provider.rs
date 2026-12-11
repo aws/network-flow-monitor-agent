@@ -455,7 +455,6 @@ impl OpenMetricProvider for InterfaceMetricsProvider {
 #[cfg(test)]
 mod tests {
     use crate::{
-        kubernetes::kubernetes_metadata_collector::PodInfo,
         open_metrics::providers::interface_metrics_provider::types::HostInterface,
         utils::FakeCommandRunner,
     };
@@ -466,11 +465,8 @@ mod tests {
     use prometheus::Registry;
     use std::{
         collections::{HashMap, HashSet},
-        net::IpAddr,
         os::unix::process::ExitStatusExt,
         process::{ExitStatus, Output},
-        str::FromStr,
-        sync::Mutex,
     };
 
     use crate::utils::test_utils::TemporaryFile;
@@ -875,36 +871,27 @@ mod tests {
         );
         let netns_stats = NetNsStats::new(Box::new(netns_runner));
 
-        // Pod information
-        let mut ip_pod_map: HashMap<IpAddr, HashMap<i32, PodInfo>> = HashMap::new();
-
-        let mut pod_1 = HashMap::<i32, PodInfo>::new();
-        pod_1.insert(
-            0,
-            PodInfo {
-                name: "pod1".into(),
-                namespace: "namespace1".into(),
-                service_name: "service1".into(),
-            },
-        );
-        ip_pod_map.insert(IpAddr::from_str("192.168.1.10").unwrap(), pod_1);
-
-        let mut pod_2 = HashMap::<i32, PodInfo>::new();
-        pod_2.insert(
-            1,
-            PodInfo {
-                name: "pod2".into(),
-                namespace: "namespace2".into(),
-                service_name: "service2".into(),
-            },
-        );
-        ip_pod_map.insert(IpAddr::from_str("192.168.2.10").unwrap(), pod_2);
-
-        let k8s_metadata = KubernetesMetadataCollector {
-            enriched_flows: 0.into(),
-            refresher_runtime: Arc::new(Mutex::new(None)),
-            pod_info_arc: Arc::new(Mutex::new(ip_pod_map)),
-        };
+        // Pod information, fed the way the pod watcher does.
+        let k8s_metadata = KubernetesMetadataCollector::new();
+        for (name, namespace, ip) in [
+            ("pod1", "namespace1", "192.168.1.10"),
+            ("pod2", "namespace2", "192.168.2.10"),
+        ] {
+            k8s_metadata.handle_pod_event(Ok(kube::runtime::watcher::Event::Apply(
+                k8s_openapi::api::core::v1::Pod {
+                    metadata: k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta {
+                        name: Some(name.into()),
+                        namespace: Some(namespace.into()),
+                        ..Default::default()
+                    },
+                    status: Some(k8s_openapi::api::core::v1::PodStatus {
+                        pod_ip: Some(ip.into()),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )));
+        }
 
         let compute_platform = ComputePlatform::Ec2K8sEks;
         InterfaceMetricsProvider {
