@@ -5,5 +5,6 @@
 pub mod efa_pod_resources;
 pub mod flow_metadata;
 pub mod kubernetes_metadata_collector;
+pub(crate) mod metadata_store;
 #[cfg(feature = "open-metrics")]
 pub mod podresources_v1;
