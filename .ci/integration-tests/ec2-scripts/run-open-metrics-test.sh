@@ -92,7 +92,7 @@ check "Metrics endpoint returns data" \
   "$([ -n "$METRICS" ] && echo true || echo false)"
 
 # System metrics
-for metric in bw_in_allowance_exceeded bw_out_allowance_exceeded pps_allowance_exceeded conntrack_allowance_exceeded linklocal_allowance_exceeded; do
+for metric in bw_in_allowance_exceeded bw_out_allowance_exceeded pps_allowance_exceeded conntrack_allowance_exceeded linklocal_allowance_exceeded conntrack_allowance_available; do
   check "System metric '${metric}' present" \
     "$(echo "$METRICS" | grep -q "^${metric}" && echo true || echo false)"
 done
