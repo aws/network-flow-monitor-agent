@@ -417,6 +417,20 @@ impl OpenMetricProvider for InterfaceMetricsProvider {
         info!(platform = self.compute_platform.to_string(); "Updating Interface Metrics");
         let metrics = self.get_metrics();
 
+        // Start from empty so series of interfaces (and pods) that are gone are not rendered with
+        // their last value forever. The scrape handler gathers only after this returns, on the
+        // same thread.
+        for gauge in [
+            &self.ingress_bytes_count,
+            &self.ingress_pkt_count,
+            &self.egress_bytes_count,
+            &self.egress_pkt_count,
+            &self.ingress_flow_count,
+            &self.egress_flow_count,
+        ] {
+            gauge.reset();
+        }
+
         for (key, value) in metrics {
             let label_values =
                 key.label_values(&self.compute_platform, &self.node_name, &self.instance_id);
@@ -1362,5 +1376,43 @@ mod tests {
             .unwrap();
 
         assert_eq!(eth0_egress.get_gauge().value(), 200.0);
+    }
+
+    #[test]
+    fn test_update_metrics_removes_vanished_interfaces() {
+        let mut metric_provider = create_mocked_ec2_plain_metric_provider();
+        let mut registry = Registry::new();
+        metric_provider.register_to(&mut registry);
+        metric_provider.update_metrics().unwrap();
+
+        // eth1 goes away.
+        let mut device_status = metric_provider
+            .iface_discovery
+            .get_interface_stats(&ComputePlatform::Ec2Plain)
+            .unwrap();
+        device_status.retain(|iface, _| iface.name == "eth0");
+        metric_provider.iface_discovery = Box::new(MockInterfaceDiscovery {
+            result: device_status,
+        });
+        metric_provider.update_metrics().unwrap();
+
+        for family in registry.gather() {
+            let ifaces: HashSet<&str> = family
+                .get_metric()
+                .iter()
+                .map(|m| {
+                    m.get_label()
+                        .iter()
+                        .find(|l| l.get_name() == "iface")
+                        .unwrap()
+                        .get_value()
+                })
+                .collect();
+            assert!(!ifaces.contains("eth1"), "{} kept eth1", family.get_name());
+            assert!(ifaces.contains("eth0"), "{} lost eth0", family.get_name());
+            if family.get_name().ends_with("_flow") {
+                assert!(ifaces.contains("host"), "{} lost host", family.get_name());
+            }
+        }
     }
 }
