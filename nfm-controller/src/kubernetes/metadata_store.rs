@@ -7,6 +7,9 @@
 //! Each watcher owns one store and is its only writer: the pod watcher writes the [`PodStore`],
 //! the EndpointSlice watcher the [`SliceStore`]. Nothing is copied between them.
 //!
+//! The watchers decode only the fields listed in `slim_objects`: a field read here must be kept
+//! there too.
+//!
 //! A lookup of an IP ([`Site`]) gathers its candidates once: the store pods there (a pod-network
 //! IP's one holder, or a node IP's hostNetwork pods) and every slice listing of the IP, each with
 //! its provenance (uid, resourceVersion, ports). Each listing gets one verdict ([`Claim`]), from

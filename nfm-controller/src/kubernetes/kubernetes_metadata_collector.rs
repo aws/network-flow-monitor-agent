@@ -10,9 +10,6 @@ use std::time::Instant;
 use futures::{Stream, StreamExt};
 use k8s_openapi::api::core::v1::Pod;
 use k8s_openapi::api::discovery::v1::EndpointSlice;
-use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
-use k8s_openapi::Metadata;
-use k8s_openapi::Resource;
 use kube::runtime::utils::StreamBackoff;
 use kube::runtime::watcher::{DefaultBackoff, Error, Event};
 use kube::runtime::{watcher, WatchStreamExt};
@@ -27,6 +24,7 @@ use tokio::runtime::Runtime;
 use crate::events::network_event::AggregateResults;
 use crate::kubernetes::flow_metadata::FlowMetadata;
 use crate::kubernetes::metadata_store::{MetadataView, PodStore, SliceStore};
+use crate::kubernetes::slim_objects::{into_full, SlimEndpointSlice, SlimPod};
 use crate::utils::crypto::ensure_default_crypto_provider_exists;
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, PartialOrd, Default)]
@@ -106,7 +104,7 @@ impl KubernetesMetadataCollector {
     async fn create_watcher_stream<K>(
     ) -> StreamBackoff<impl Stream<Item = Result<Event<K>, Error>> + Send, DefaultBackoff>
     where
-        K: Resource + Clone + DeserializeOwned + Debug + Send + 'static + Metadata<Ty = ObjectMeta>,
+        K: kube::Resource<DynamicType = ()> + Clone + DeserializeOwned + Debug + Send + 'static,
     {
         let client = Client::try_default()
             .await
@@ -117,17 +115,20 @@ impl KubernetesMetadataCollector {
 
     /// Start a watcher for pod changes. This will run forever
     async fn start_pod_watcher(pods: Arc<RwLock<PodStore>>) {
-        let pod_stream = Self::create_watcher_stream::<Pod>().await;
+        let pod_stream = Self::create_watcher_stream::<SlimPod>().await;
         pod_stream
-            .for_each(|pod_event| async { Self::apply_pod_event(&pods, pod_event) })
+            .for_each(|pod_event| async {
+                Self::apply_pod_event(&pods, into_full::<_, Pod>(pod_event))
+            })
             .await;
     }
 
     /// Start a watcher for endpoint slice changes. This will run forever
     async fn start_endpoint_slice_watcher(slices: Arc<RwLock<SliceStore>>) {
-        let endpoints_stream = Self::create_watcher_stream::<EndpointSlice>().await;
+        let endpoints_stream = Self::create_watcher_stream::<SlimEndpointSlice>().await;
         endpoints_stream
             .for_each(|slice_result| async {
+                let slice_result = into_full::<_, EndpointSlice>(slice_result);
                 Self::apply_endpoint_slice_event(&slices, slice_result)
             })
             .await;
@@ -259,6 +260,7 @@ impl KubernetesMetadataCollector {
 #[cfg(test)]
 mod test_adapters {
     use super::*;
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
     impl KubernetesMetadataCollector {
         /// Feed one pod watcher event, exactly as the pod watcher does.
@@ -387,6 +389,7 @@ mod tests {
 
     use super::*;
     use super::{KubernetesMetadataCollector, PodInfo};
+    use k8s_openapi::{Metadata, Resource};
 
     static TEST_POD_PORT: i32 = 100;
 
@@ -1019,6 +1022,7 @@ mod store_tests {
     use kube::core::Status;
 
     use super::*;
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
     use Step::*;
 
     static TEST_POD_PORT: i32 = 100;
