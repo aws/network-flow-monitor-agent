@@ -109,6 +109,10 @@ impl<C: Clock> EventProvider for EventProviderEbpf<C> {
             self.decrease_sampling_interval();
         }
 
+        // Take in conntrack events first: then every event the NAT resolver holds is from a
+        // socket that connected before the socket ring is read below.
+        nat_resolver.perform_aggregation_cycle();
+
         // Drain socket properties from the ringbuf (zero syscalls — memory-mapped).
         let now_us = self.clock.now_us();
         let context_timestamp = now_us.saturating_sub(self.notrack_us / 2);
@@ -141,7 +145,6 @@ impl<C: Clock> EventProvider for EventProviderEbpf<C> {
             .update_stats_and_get_deltas(&mut self.sock_stream, staleness_timestamp);
 
         // Apply beyond-NAT sock properties to any NAT'd sockets.
-        nat_resolver.perform_aggregation_cycle(); // call order matters. should be after reading bpf for higher accuracy
         let sock_nat_result = nat_resolver.store_beyond_nat_entries(&mut self.sock_cache);
 
         // Aggregate our delta stats into flows.
