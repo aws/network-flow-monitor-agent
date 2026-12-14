@@ -16,6 +16,7 @@ use crate::{
 use anyhow;
 use log::info;
 use prometheus::{IntGaugeVec, Registry};
+use std::collections::HashSet;
 
 /// System level metrics.
 struct SystemMetric {
@@ -36,6 +37,7 @@ struct SystemMetricValues {
     pps_allowance_exceeded: u64,
     conntrack_allowance_exceeded: u64,
     linklocal_allowance_exceeded: u64,
+    conntrack_allowance_available: u64,
 }
 
 pub struct SystemMetricsProvider {
@@ -50,6 +52,9 @@ pub struct SystemMetricsProvider {
     pps_allowance_exceeded: IntGaugeVec,
     conntrack_allowance_exceeded: IntGaugeVec,
     linklocal_allowance_exceeded: IntGaugeVec,
+    conntrack_allowance_available: IntGaugeVec,
+    // Interfaces that reported a non-zero conntrack_allowance_available at least once.
+    conntrack_available_ifaces: HashSet<String>,
 }
 
 impl SystemMetricsProvider {
@@ -87,6 +92,12 @@ impl SystemMetricsProvider {
                 "linklocal_allowance_exceeded",
                 "The number of packets dropped because the PPS of the traffic to local proxy services exceeded the maximum for the network interface."
             ),
+            conntrack_allowance_available: build_gauge_metric::<SystemMetric>(
+                compute_platform,
+                "conntrack_allowance_available",
+                "The number of tracked connections that can be established by the instance before hitting the Connections Tracked allowance of that instance type."
+            ),
+            conntrack_available_ifaces: HashSet::new(),
         }
     }
 
@@ -106,6 +117,7 @@ impl SystemMetricsProvider {
                     pps_allowance_exceeded: host_stat.stats.pps_allowance_exceeded,
                     conntrack_allowance_exceeded: host_stat.stats.conntrack_allowance_exceeded,
                     linklocal_allowance_exceeded: host_stat.stats.linklocal_allowance_exceeded,
+                    conntrack_allowance_available: host_stat.stats.conntrack_allowance_available,
                 },
             })
         }
@@ -164,6 +176,9 @@ impl OpenMetricProvider for SystemMetricsProvider {
         registry
             .register(Box::new(self.linklocal_allowance_exceeded.clone()))
             .unwrap();
+        registry
+            .register(Box::new(self.conntrack_allowance_available.clone()))
+            .unwrap();
     }
 
     fn update_metrics(&mut self) -> Result<(), anyhow::Error> {
@@ -189,6 +204,19 @@ impl OpenMetricProvider for SystemMetricsProvider {
             self.linklocal_allowance_exceeded
                 .with_label_values(&label_values)
                 .set(metric.value.linklocal_allowance_exceeded as i64);
+            // A driver that does not report the stat reads as 0, which would look like an
+            // exhausted table. Export it only once the interface has reported a non-zero value.
+            // shortcut: an agent started while the table is already full exports nothing for
+            // that interface until headroom returns; a parsed-or-not flag per stat would fix it.
+            if metric.value.conntrack_allowance_available > 0 {
+                self.conntrack_available_ifaces
+                    .insert(metric.key.iface.clone());
+            }
+            if self.conntrack_available_ifaces.contains(&metric.key.iface) {
+                self.conntrack_allowance_available
+                    .with_label_values(&label_values)
+                    .set(metric.value.conntrack_allowance_available as i64);
+            }
         }
 
         Ok(())
@@ -268,6 +296,7 @@ mod tests {
                 pps_allowance_exceeded: 300,
                 conntrack_allowance_exceeded: 400,
                 linklocal_allowance_exceeded: 500,
+                conntrack_allowance_available: 600,
             },
         };
 
@@ -295,6 +324,7 @@ mod tests {
                 pps_allowance_exceeded: 300,
                 conntrack_allowance_exceeded: 400,
                 linklocal_allowance_exceeded: 500,
+                conntrack_allowance_available: 600,
             },
         };
 
@@ -318,7 +348,7 @@ mod tests {
         let _ = provider.update_metrics();
         let metric_families = registry.gather();
 
-        assert_eq!(metric_families.len(), 5);
+        assert_eq!(metric_families.len(), 6);
 
         let metric_names: Vec<String> = metric_families
             .iter()
@@ -330,6 +360,7 @@ mod tests {
         assert!(metric_names.contains(&"pps_allowance_exceeded".to_string()));
         assert!(metric_names.contains(&"conntrack_allowance_exceeded".to_string()));
         assert!(metric_names.contains(&"linklocal_allowance_exceeded".to_string()));
+        assert!(metric_names.contains(&"conntrack_allowance_available".to_string()));
     }
 
     #[test]
@@ -362,7 +393,7 @@ mod tests {
             // Verify we have the expected number of metric families
             assert_eq!(
                 metric_families.len(),
-                5,
+                6,
                 "Failed for platform: {:?}",
                 platform
             );
@@ -378,6 +409,7 @@ mod tests {
             assert!(metric_names.contains(&"pps_allowance_exceeded".to_string()));
             assert!(metric_names.contains(&"conntrack_allowance_exceeded".to_string()));
             assert!(metric_names.contains(&"linklocal_allowance_exceeded".to_string()));
+            assert!(metric_names.contains(&"conntrack_allowance_available".to_string()));
         }
     }
 
@@ -398,7 +430,7 @@ mod tests {
                 HashSet::from_iter(SystemMetric::get_labels(platform).iter().copied());
 
             // Verify we have the expected number of metric families
-            assert_eq!(metric_families.len(), 5);
+            assert_eq!(metric_families.len(), 6);
 
             for metric_family in metric_families {
                 // Each metric family should have at least one metric
@@ -457,6 +489,13 @@ mod tests {
     fn create_mocked_provider_for_platform(
         compute_platform: ComputePlatform,
     ) -> SystemMetricsProvider {
+        create_mocked_provider_with_conntrack_available(compute_platform, 10)
+    }
+
+    fn create_mocked_provider_with_conntrack_available(
+        compute_platform: ComputePlatform,
+        conntrack_available: u64,
+    ) -> SystemMetricsProvider {
         // Mock ENI
         let mut eni_command_runner = Box::new(FakeCommandRunner::new());
         eni_command_runner.add_expectation(
@@ -495,7 +534,7 @@ mod tests {
             &["-S", "eth1"],
             Ok(Output {
                 status: ExitStatus::from_raw(0),
-                stdout: format!(ethtool_template!(), 5, 6, 9, 7, 8, 10)
+                stdout: format!(ethtool_template!(), 5, 6, 9, 7, 8, conntrack_available)
                     .as_bytes()
                     .to_vec(),
                 stderr: vec![],
@@ -506,7 +545,7 @@ mod tests {
             &["-S", "eth2"],
             Ok(Output {
                 status: ExitStatus::from_raw(0),
-                stdout: format!(ethtool_template!(), 5, 6, 9, 7, 8, 10)
+                stdout: format!(ethtool_template!(), 5, 6, 9, 7, 8, conntrack_available)
                     .as_bytes()
                     .to_vec(),
                 stderr: vec![],
@@ -578,6 +617,12 @@ mod tests {
                 "linklocal_allowance_exceeded",
                 "description",
             ),
+            conntrack_allowance_available: build_gauge_metric::<SystemMetric>(
+                &compute_platform,
+                "conntrack_allowance_available",
+                "description",
+            ),
+            conntrack_available_ifaces: Default::default(),
         }
     }
 
@@ -590,5 +635,42 @@ mod tests {
         let metrics = provider.get_metrics();
         // 2 interfaces
         assert_eq!(metrics.len(), 2);
+    }
+
+    #[test]
+    fn test_conntrack_allowance_available_is_exported_as_level() {
+        let mut provider = create_mocked_provider();
+        let mut registry = Registry::new();
+        provider.register_to(&mut registry);
+        provider.update_metrics().unwrap();
+
+        let families = registry.gather();
+        let available = families
+            .iter()
+            .find(|mf| mf.get_name() == "conntrack_allowance_available")
+            .unwrap();
+        // One series per ENI, carrying the level read from ethtool (10), not a delta.
+        assert_eq!(available.get_metric().len(), 2);
+        for metric in available.get_metric() {
+            assert_eq!(metric.get_gauge().value(), 10.0);
+        }
+    }
+
+    #[test]
+    fn test_conntrack_allowance_available_not_exported_when_never_reported() {
+        let mut provider =
+            create_mocked_provider_with_conntrack_available(ComputePlatform::Ec2Plain, 0);
+        let mut registry = Registry::new();
+        provider.register_to(&mut registry);
+        provider.update_metrics().unwrap();
+
+        let families = registry.gather();
+        assert!(!families
+            .iter()
+            .any(|mf| mf.get_name() == "conntrack_allowance_available"));
+        // The other allowance metrics are still exported.
+        assert!(families
+            .iter()
+            .any(|mf| mf.get_name() == "conntrack_allowance_exceeded"));
     }
 }
