@@ -1,7 +1,7 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use log::info;
+use log::{error, info};
 use netlink_packet_core::{NetlinkMessage, NetlinkPayload};
 use netlink_packet_netfilter::{
     constants::NFNLGRP_CONNTRACK_NEW,
@@ -14,6 +14,7 @@ use std::io::ErrorKind;
 use std::os::fd::AsRawFd;
 
 use super::vpc_cidr_checker::VpcCidrChecker;
+use super::{Clock, SystemBootClock};
 
 // Each raw netlink datagram in socket consumes 1280 bytes.
 // Targeting to handle up to 100k new connections per second, we need a storage for 10k * 1280 = 12_800_000, i.e. 12.8MBytes (assuming 100msec agg period).
@@ -45,6 +46,9 @@ fn set_rx_buf_sz_force(socket: &Socket, size: usize) -> bool {
 pub struct ConntrackEntry {
     pub original: ConnectionProperties,
     pub reply: ConnectionProperties,
+    /// The reply tuple as the kernel reported it, when `reply` had its SNAT removed (SNAT and DNAT
+    /// of a VPC source): a server socket behind that NAT has this tuple, not `reply`.
+    pub raw_reply: Option<ConnectionProperties>,
 }
 
 pub trait ConnectionPropertiesHelpers {
@@ -64,6 +68,18 @@ impl ConnectionPropertiesHelpers for ConnectionProperties {
 pub trait ConntrackProvider {
     fn get_new_entries(&mut self) -> Result<Vec<ConntrackEntry>, String>;
     fn stats_summary(&self) -> String;
+    /// Whether a conntrack entry found by a lookup is one this provider keeps as an event (see
+    /// `classify_nat`), with `reply` normalized the same way.
+    fn keeps_entry(
+        &self,
+        original: &ConnectionProperties,
+        reply: &mut ConnectionProperties,
+    ) -> bool;
+    /// Boot-clock time (us) of the last receive overflow, when the kernel dropped events because
+    /// the receive buffer was full; 0 if none.
+    fn last_loss_us(&self) -> u64 {
+        0
+    }
 }
 
 pub struct ConntrackListener {
@@ -77,6 +93,8 @@ pub struct ConntrackListener {
     non_nats: u64,
     non_tcps: u64,
     events: u64,
+    overflows: u64,
+    last_loss_us: u64,
 }
 
 impl ConntrackListener {
@@ -123,10 +141,12 @@ impl ConntrackListener {
             non_tcps: 0,
             snat_skips: 0,
             events: 0,
+            overflows: 0,
+            last_loss_us: 0,
         }
     }
 
-    fn parse_connection_properties(
+    pub(crate) fn parse_connection_properties(
         msg: NetlinkMessage<NetfilterMessage>,
     ) -> Result<(ConnectionProperties, ConnectionProperties), String> {
         let mut orig_opt: Option<ConnectionProperties> = None;
@@ -177,44 +197,94 @@ impl ConntrackListener {
         }
     }
 
-    /// Decide whether to ignore the conntrack event or not.
-    /// Particularly we do not care when there is no NAT at all,
-    /// And also when theres only SNAT, but the original source is already a VPC CIDR IP.
-    /// When both SNAT and DNAT occur and original source is a VPC CIDR IP, we modify the reply to remove SNAT effects.
+    /// The entry to keep for a conntrack event, or None if it is ignored (see `classify_nat`).
+    pub(crate) fn accept_event(
+        &mut self,
+        original: ConnectionProperties,
+        mut reply: ConnectionProperties,
+    ) -> Option<ConntrackEntry> {
+        let raw = reply;
+        self.filter_and_normalize_event(&original, &mut reply)
+            .then(|| ConntrackEntry {
+                original,
+                reply,
+                raw_reply: (raw != reply).then_some(raw),
+            })
+    }
+
+    /// Decide whether to ignore the conntrack event or not (see `classify_nat`), counting why.
     /// Returns true if we should accept this event.
     fn filter_and_normalize_event(
         &mut self,
         original: &ConnectionProperties,
         reply: &mut ConnectionProperties,
     ) -> bool {
-        // NFM only operates on TCP. Ignore UDP falsely interfering with NAT logic.
-        if original.protocol != libc::IPPROTO_TCP as u8 {
-            self.non_tcps += 1;
-            return false;
-        }
-        if original.is_inverse_of(reply) {
-            // This is not a NAT-ed connection, ignore this event.
-            self.non_nats += 1;
-            return false;
-        }
-
-        let snat_occurred = original.src_ip != reply.dst_ip;
-        if snat_occurred && self.vpc_cidr_checker.is_vpc_ip(&original.src_ip) {
-            let dnat_occurred = original.dst_ip != reply.src_ip;
-            if dnat_occurred {
-                // If both SNAT and DNAT occurred, and source is VPC IP, remove SNAT effect
-                reply.dst_ip = original.src_ip;
-                reply.dst_port = original.src_port;
+        match classify_nat(original, reply, &self.vpc_cidr_checker) {
+            NatClass::NonTcp => self.non_tcps += 1,
+            NatClass::NonNat => self.non_nats += 1,
+            NatClass::SnatSkip => self.snat_skips += 1,
+            NatClass::SnatOverride => {
                 self.snat_overrides += 1;
-            } else {
-                // Skip if only SNAT occurred and source is VPC ENI IP
-                self.snat_skips += 1;
-                return false;
+                return true;
             }
+            NatClass::Nat => return true,
         }
-
-        true
+        false
     }
+}
+
+/// How a conntrack entry is treated for NAT reversal.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NatClass {
+    /// Not TCP: ignored.
+    NonTcp,
+    /// Reply is the mirror of the original: no NAT, ignored.
+    NonNat,
+    /// Only SNAT, and the source is a VPC IP: ignored.
+    SnatSkip,
+    /// SNAT and DNAT with a VPC source: kept, with the SNAT removed from `reply`.
+    SnatOverride,
+    /// Kept as is.
+    Nat,
+}
+
+impl NatClass {
+    pub fn is_kept(self) -> bool {
+        matches!(self, NatClass::SnatOverride | NatClass::Nat)
+    }
+}
+
+/// Decide whether a conntrack entry matters for NAT reversal.
+/// Particularly we do not care when there is no NAT at all,
+/// And also when theres only SNAT, but the original source is already a VPC CIDR IP.
+/// When both SNAT and DNAT occur and original source is a VPC CIDR IP, we modify the reply to remove SNAT effects.
+pub fn classify_nat(
+    original: &ConnectionProperties,
+    reply: &mut ConnectionProperties,
+    vpc_cidr_checker: &VpcCidrChecker,
+) -> NatClass {
+    // NFM only operates on TCP. Ignore UDP falsely interfering with NAT logic.
+    if original.protocol != libc::IPPROTO_TCP as u8 {
+        return NatClass::NonTcp;
+    }
+    if original.is_inverse_of(reply) {
+        return NatClass::NonNat;
+    }
+
+    let snat_occurred = original.src_ip != reply.dst_ip;
+    if snat_occurred && vpc_cidr_checker.is_vpc_ip(&original.src_ip) {
+        let dnat_occurred = original.dst_ip != reply.src_ip;
+        if dnat_occurred {
+            // If both SNAT and DNAT occurred, and source is VPC IP, remove SNAT effect
+            reply.dst_ip = original.src_ip;
+            reply.dst_port = original.src_port;
+            return NatClass::SnatOverride;
+        }
+        // Skip if only SNAT occurred and source is VPC ENI IP
+        return NatClass::SnatSkip;
+    }
+
+    NatClass::Nat
 }
 
 impl ConntrackProvider for ConntrackListener {
@@ -227,8 +297,18 @@ impl ConntrackProvider for ConntrackListener {
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
                     break;
                 }
+                Err(e) if e.raw_os_error() == Some(libc::ENOBUFS) => {
+                    // The receive buffer overflowed and the kernel dropped events. The socket stays
+                    // usable and the queued events are still there: keep what was read, note when,
+                    // and carry on.
+                    self.overflows += 1;
+                    self.last_loss_us = SystemBootClock {}.now_us();
+                    continue;
+                }
                 Err(e) => {
-                    return Err(format!("Failed to read from netlink socket: {e:?}"));
+                    // Keep the events read so far; the next drain retries the socket.
+                    error!(error:? = e, events = events.len(); "Failed to read from netlink socket");
+                    break;
                 }
                 _ => {}
             }
@@ -243,9 +323,9 @@ impl ConntrackProvider for ConntrackListener {
             };
 
             match Self::parse_connection_properties(msg) {
-                Ok((original, mut reply)) => {
-                    if self.filter_and_normalize_event(&original, &mut reply) {
-                        events.push(ConntrackEntry { original, reply });
+                Ok((original, reply)) => {
+                    if let Some(entry) = self.accept_event(original, reply) {
+                        events.push(entry);
                     }
                 }
                 Err(_) => {
@@ -261,9 +341,26 @@ impl ConntrackProvider for ConntrackListener {
 
     fn stats_summary(&self) -> String {
         format!(
-            "events:{}, snat_overrides:{}, snat_skips:{}, non_nats:{}, non_tcps:{}",
-            self.events, self.snat_overrides, self.snat_skips, self.non_nats, self.non_tcps
+            "events:{}, snat_overrides:{}, snat_skips:{}, non_nats:{}, non_tcps:{}, overflows:{}",
+            self.events,
+            self.snat_overrides,
+            self.snat_skips,
+            self.non_nats,
+            self.non_tcps,
+            self.overflows
         )
+    }
+
+    fn last_loss_us(&self) -> u64 {
+        self.last_loss_us
+    }
+
+    fn keeps_entry(
+        &self,
+        original: &ConnectionProperties,
+        reply: &mut ConnectionProperties,
+    ) -> bool {
+        classify_nat(original, reply, &self.vpc_cidr_checker).is_kept()
     }
 }
 
@@ -693,6 +790,8 @@ mod test {
             non_tcps: 0,
             snat_skips: 0,
             events: 0,
+            overflows: 0,
+            last_loss_us: 0,
         };
 
         let orig_src = "10.0.1.5";
@@ -770,7 +869,45 @@ mod test {
 
         assert_eq!(
             listener.stats_summary(),
-            "events:0, snat_overrides:1, snat_skips:1, non_nats:0, non_tcps:0"
+            "events:0, snat_overrides:1, snat_skips:1, non_nats:0, non_tcps:0, overflows:0"
         );
+
+        // The kept entry carries the untranslated reply only when SNAT was removed from it.
+        let entry = listener
+            .accept_event(original_both, reply_both_raw())
+            .unwrap();
+        assert_eq!(entry.raw_reply, Some(reply_both_raw()));
+        assert_eq!(entry.reply.dst_ip, IpAddr::from_str(orig_src).unwrap());
+        let entry = listener.accept_event(original, reply_dnat).unwrap();
+        assert_eq!(entry.raw_reply, None);
+        assert!(listener
+            .accept_event(original, original.reverse_tuple())
+            .is_none());
+    }
+
+    fn reply_both_raw() -> ConnectionProperties {
+        ConnectionProperties {
+            src_ip: IpAddr::from_str("192.168.10.10").unwrap(),
+            dst_ip: IpAddr::from_str("1.2.3.4").unwrap(),
+            src_port: 8080,
+            dst_port: 6000,
+            protocol: libc::IPPROTO_TCP as u8,
+        }
+    }
+
+    trait Reverse {
+        fn reverse_tuple(&self) -> ConnectionProperties;
+    }
+
+    impl Reverse for ConnectionProperties {
+        fn reverse_tuple(&self) -> ConnectionProperties {
+            ConnectionProperties {
+                src_ip: self.dst_ip,
+                dst_ip: self.src_ip,
+                src_port: self.dst_port,
+                dst_port: self.src_port,
+                protocol: self.protocol,
+            }
+        }
     }
 }

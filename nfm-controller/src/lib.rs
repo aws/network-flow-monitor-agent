@@ -496,7 +496,7 @@ mod test {
         fn get_beyond_nat_entry(&self, _sock_context: &SockContext) -> Option<SockContext> {
             None
         }
-        fn store_beyond_nat_entries(&self, _sock_cache: &mut SockCache) -> SockOperationResult {
+        fn store_beyond_nat_entries(&mut self, _sock_cache: &mut SockCache) -> SockOperationResult {
             SockOperationResult::default()
         }
         fn num_entries(&self) -> usize {

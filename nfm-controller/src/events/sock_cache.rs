@@ -23,6 +23,8 @@ pub struct SockWrapper {
     pub is_stale: bool,
     pub is_complete: bool,
     pub cycles_not_fully_initialized: Option<u8>,
+    /// NAT resolution: conntrack lookups done for this context so far.
+    pub nat_lookups: u8,
 }
 
 impl SockWrapper {
@@ -30,6 +32,7 @@ impl SockWrapper {
         Self {
             context,
             context_external: None,
+            nat_lookups: 0,
             agg_stats,
             is_stale: false,
             is_complete: false,
@@ -43,6 +46,7 @@ impl SockWrapper {
         }
         self.context = new_context;
         self.context_external = None;
+        self.nat_lookups = 0;
         self.agg_stats.stats.last_touched_us = now_us;
         self.is_stale = false;
         self.is_complete = false;
@@ -118,6 +122,10 @@ impl SockCache {
 
     pub fn get(&self, sock_key: &SockKey) -> Option<&SockWrapper> {
         self.cache.get(sock_key)
+    }
+
+    pub fn get_mut(&mut self, sock_key: &SockKey) -> Option<&mut SockWrapper> {
+        self.cache.get_mut(sock_key)
     }
 
     pub fn get_last_touched(&self, sock_key: &SockKey) -> u64 {

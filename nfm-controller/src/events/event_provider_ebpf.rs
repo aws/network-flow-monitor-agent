@@ -109,6 +109,10 @@ impl<C: Clock> EventProvider for EventProviderEbpf<C> {
             self.decrease_sampling_interval();
         }
 
+        // Take in conntrack events first: any newer than this point belong to sockets the ring
+        // read below may not show yet.
+        nat_resolver.begin_cycle();
+
         // Drain socket properties from the ringbuf (zero syscalls — memory-mapped).
         let now_us = self.clock.now_us();
         let context_timestamp = now_us.saturating_sub(self.notrack_us / 2);

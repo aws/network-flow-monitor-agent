@@ -4,6 +4,7 @@
 pub mod clock;
 pub mod command_runner;
 pub mod conntrack_listener;
+pub mod conntrack_query;
 pub mod cpu;
 pub mod credentials;
 pub mod crypto;
