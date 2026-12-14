@@ -34,6 +34,10 @@ pub struct PodInfo {
     pub service_name: String,
 }
 
+/// Page size of the initial list and of every relist. The watcher reads a whole page body into
+/// memory and decodes it at once: 50 pods of 150 KiB is about 7.5 MiB of body.
+const LIST_PAGE_SIZE: u32 = 50;
+
 /// Kubernetes metadata for flows. The pod watcher writes only `pods` and the EndpointSlice
 /// watcher writes only `slices`; lookups join the two (see `metadata_store`).
 pub struct KubernetesMetadataCollector {
@@ -110,7 +114,7 @@ impl KubernetesMetadataCollector {
             .await
             .expect("Failed to create Kubernetes client, perhaps you are running with '-k on' in a non kubernetes environment?");
         let api = Api::all(client);
-        watcher(api, watcher::Config::default().page_size(150)).default_backoff()
+        watcher(api, watcher::Config::default().page_size(LIST_PAGE_SIZE)).default_backoff()
     }
 
     /// Start a watcher for pod changes. This will run forever
