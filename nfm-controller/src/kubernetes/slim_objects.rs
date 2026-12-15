@@ -10,6 +10,7 @@
 //! the same types as before. A field `metadata_store` starts reading must be kept here too: the
 //! test below decodes the same objects both ways and compares what the stores answer.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use k8s_openapi::api::core::v1::{
@@ -18,32 +19,58 @@ use k8s_openapi::api::core::v1::{
 use k8s_openapi::api::discovery::v1::{Endpoint, EndpointConditions, EndpointPort, EndpointSlice};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::{ObjectMeta, OwnerReference, Time};
 use kube::runtime::watcher::{Error, Event};
+use serde::de::{IgnoredAny, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer};
 
 /// The label an EndpointSlice carries its Service name in.
 const SERVICE_NAME_LABEL: &str = "kubernetes.io/service-name";
 
+/// Only the Service-name entry of a label map: the other labels are skipped without allocating.
+fn service_label<'de, D: Deserializer<'de>>(
+    d: D,
+) -> Result<Option<BTreeMap<String, String>>, D::Error> {
+    struct Labels;
+    impl<'de> Visitor<'de> for Labels {
+        type Value = Option<BTreeMap<String, String>>;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a map of labels")
+        }
+
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut service = None;
+            while let Some(key) = map.next_key::<Cow<str>>()? {
+                if key == SERVICE_NAME_LABEL {
+                    service = Some(map.next_value::<String>()?);
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(service.map(|service| BTreeMap::from([(SERVICE_NAME_LABEL.to_string(), service)])))
+        }
+    }
+    d.deserialize_any(Labels)
+}
+
+/// The pod store reads no labels and no owner references.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct SlimMeta {
+struct SlimPodMeta {
     name: Option<String>,
     generate_name: Option<String>,
     namespace: Option<String>,
     uid: Option<String>,
     resource_version: Option<String>,
     deletion_timestamp: Option<Time>,
-    labels: Option<BTreeMap<String, String>>,
-    owner_references: Option<Vec<OwnerReference>>,
 }
 
-/// ObjectMeta with the identity fields, resourceVersion, deletionTimestamp, the service-name
-/// label and owner references.
-fn slim_meta<'de, D: Deserializer<'de>>(d: D) -> Result<ObjectMeta, D::Error> {
-    let meta = SlimMeta::deserialize(d)?;
-    let labels = meta.labels.and_then(|mut labels| {
-        let service = labels.remove(SERVICE_NAME_LABEL)?;
-        Some(BTreeMap::from([(SERVICE_NAME_LABEL.to_string(), service)]))
-    });
+/// ObjectMeta with the identity fields, resourceVersion and deletionTimestamp.
+fn pod_meta<'de, D: Deserializer<'de>>(d: D) -> Result<ObjectMeta, D::Error> {
+    let meta = SlimPodMeta::deserialize(d)?;
     Ok(ObjectMeta {
         name: meta.name,
         generate_name: meta.generate_name,
@@ -51,7 +78,30 @@ fn slim_meta<'de, D: Deserializer<'de>>(d: D) -> Result<ObjectMeta, D::Error> {
         uid: meta.uid,
         resource_version: meta.resource_version,
         deletion_timestamp: meta.deletion_timestamp,
-        labels,
+        ..Default::default()
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SlimSliceMeta {
+    name: Option<String>,
+    namespace: Option<String>,
+    resource_version: Option<String>,
+    #[serde(default, deserialize_with = "service_label")]
+    labels: Option<BTreeMap<String, String>>,
+    owner_references: Option<Vec<OwnerReference>>,
+}
+
+/// ObjectMeta with the name, namespace, resourceVersion, the service-name label and owner
+/// references.
+fn slice_meta<'de, D: Deserializer<'de>>(d: D) -> Result<ObjectMeta, D::Error> {
+    let meta = SlimSliceMeta::deserialize(d)?;
+    Ok(ObjectMeta {
+        name: meta.name,
+        namespace: meta.namespace,
+        resource_version: meta.resource_version,
+        labels: meta.labels,
         owner_references: meta.owner_references,
         ..Default::default()
     })
@@ -83,7 +133,7 @@ struct SlimPodStatus {
 #[derive(Clone, Debug, Deserialize, kube::Resource)]
 #[resource(inherit = Pod)]
 pub struct SlimPod {
-    #[serde(deserialize_with = "slim_meta")]
+    #[serde(deserialize_with = "pod_meta")]
     metadata: ObjectMeta,
     spec: Option<SlimPodSpec>,
     status: Option<SlimPodStatus>,
@@ -126,7 +176,7 @@ struct SlimEndpoint {
 #[resource(inherit = EndpointSlice)]
 #[serde(rename_all = "camelCase")]
 pub struct SlimEndpointSlice {
-    #[serde(deserialize_with = "slim_meta")]
+    #[serde(deserialize_with = "slice_meta")]
     metadata: ObjectMeta,
     #[serde(default)]
     address_type: String,
