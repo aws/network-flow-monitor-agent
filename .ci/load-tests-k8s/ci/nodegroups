@@ -1,0 +1,67 @@
+#!/bin/bash
+# Node groups of the perf clusters (load plus one per agent node type, at most 1 node each).
+#
+# Usage: nodegroups <region> up <cluster>...    move each to the latest EKS AL2023 AMI of its
+#                                               cluster's version if it is behind, then 1 node
+#        nodegroups <region> down <cluster>...  0 nodes; never fails, so it can run as cleanup
+#
+# The AMI update runs while the group has no nodes, so it replaces nothing and takes a minute or
+# two, and only when EKS released a new AMI. It also follows a cluster version upgrade (including
+# EKS's automatic one at the end of standard support).
+
+set -o pipefail
+set -o nounset
+
+REGION=$1 ACTION=$2
+shift 2
+
+retry() { # An update still in progress (ResourceInUseException) clears within a minute or two.
+  for attempt in 1 2 3 4 5 6; do
+    "$@" > /dev/null && return 0
+    [[ $attempt == 6 ]] && return 1
+    sleep 20
+  done
+}
+
+groups=()
+for cluster in "$@"; do
+  for ng in $(aws eks list-nodegroups --cluster-name "$cluster" --region "$REGION" --query nodegroups --output text); do
+    groups+=("$cluster/$ng")
+  done
+done
+[[ ${#groups[@]} -gt 0 ]] || { echo "::error::no node groups found"; [[ $ACTION == down ]] && exit 0; exit 1; }
+
+if [[ $ACTION == down ]]; then
+  for g in "${groups[@]}"; do
+    retry aws eks update-nodegroup-config --cluster-name "${g%%/*}" --nodegroup-name "${g#*/}" --region "$REGION" \
+      --scaling-config minSize=0,maxSize=1,desiredSize=0 && echo "$g -> 0"
+  done
+  exit 0
+fi
+
+rc=0
+updating=()
+for g in "${groups[@]}"; do
+  target=$(aws eks describe-cluster --name "${g%%/*}" --region "$REGION" --query cluster.version --output text)
+  read -r release ami <<< "$(aws eks describe-nodegroup --cluster-name "${g%%/*}" --nodegroup-name "${g#*/}" \
+    --region "$REGION" --query 'nodegroup.[releaseVersion,amiType]' --output text)"
+  arch=x86_64; [[ $ami == *ARM* ]] && arch=arm64
+  latest=$(aws ssm get-parameter --region "$REGION" --query Parameter.Value --output text \
+    --name "/aws/service/eks/optimized-ami/${target}/amazon-linux-2023/${arch}/standard/recommended/release_version")
+  # The release (e.g. 1.35.11-20261210) names the Kubernetes version too, so this also catches
+  # a node group left behind by a cluster upgrade. A group newer than the SSM value (EKS creates
+  # groups from a release the parameter has not caught up with yet) is left alone.
+  if [[ $(printf '%s\n' "$release" "$latest" | sort -V | head -n 1) != "$latest" ]]; then
+    echo "$g: AMI $release -> latest"
+    retry aws eks update-nodegroup-version --cluster-name "${g%%/*}" --nodegroup-name "${g#*/}" --region "$REGION" \
+      && updating+=("$g") || rc=1
+  fi
+done
+for g in "${updating[@]}"; do
+  aws eks wait nodegroup-active --cluster-name "${g%%/*}" --nodegroup-name "${g#*/}" --region "$REGION" || rc=1
+done
+for g in "${groups[@]}"; do
+  retry aws eks update-nodegroup-config --cluster-name "${g%%/*}" --nodegroup-name "${g#*/}" --region "$REGION" \
+    --scaling-config minSize=0,maxSize=1,desiredSize=1 && echo "$g -> 1" || rc=1
+done
+exit $rc

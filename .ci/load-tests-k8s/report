@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Markdown PR comment from perf.py results: head vs base per scenario and node type.
+
+Usage: report <results-dir> <base-label> <head-label>
+       (reads <results-dir>/<cluster>/blocks.jsonl and sizes.json from every cluster)
+
+Blocks 2i-1 and 2i ran base and head on the same node one after the other. The difference is the
+mean of those per-pair differences (head - base) with its 95% confidence interval (Student t), as a
+percent of base's mean. A change is flagged only when the interval excludes 0. Report only.
+"""
+import collections, glob, json, os, statistics, sys
+
+METRICS = [  # key, label, format
+    ("cpu_mcores", "CPU (mcores)", "{:.1f}"),
+    ("rss_mb", "RSS, cgroup anon p50 (MB)", "{:.1f}"),
+    ("peak_mb", "cgroup peak (MB)", "{:.1f}"),
+    ("sync_s", "time to first pod sync (s)", "{:.1f}"),
+    ("lists", "LIST requests", "{:.0f}"),
+    ("list_mb", "LIST bytes (MB)", "{:.0f}"),
+    ("enriched_per_publish", "enriched flows per report", "{:.0f}"),
+]
+SUMMARY = ["cpu_mcores", "rss_mb", "sync_s"]
+T95 = {1: 12.706, 2: 4.303, 3: 3.182, 4: 2.776, 5: 2.571, 6: 2.447, 7: 2.365, 8: 2.306, 9: 2.262, 10: 2.228}
+LOAD = "per agent node 2000 long-lived + 500 new conns/s and 100 source ports reused every 0.2 s (RST close)"
+SCENARIOS = {
+    "small": "20k pods of {kib} KiB, churn 20 pods/s",
+    "small-om": "20k pods of {kib} KiB, churn 20 pods/s, OpenMetrics on (scraped every 15 s)",
+    "big": "20k pods of {kib} KiB, churn 5 pods/s",
+    "big-om": "20k pods of {kib} KiB, churn 5 pods/s, OpenMetrics on (scraped every 15 s)",
+}
+
+
+def compare(rows, key):
+    """(base mean, head mean, diff %, CI half-width %, pairs) or None."""
+    by_block = {r["block"]: r for r in rows if r.get("valid") and r.get(key) is not None}
+    pairs = [(by_block[b], by_block[b + 1]) for b in sorted(by_block) if b % 2 == 1 and b + 1 in by_block]
+    pairs = [(x, y) if x["variant"] == "base" else (y, x) for x, y in pairs]
+    pairs = [(b, h) for b, h in pairs if b["variant"] == "base" and h["variant"] == "head"]
+    if not pairs:
+        return None
+    base = statistics.mean(b[key] for b, _ in pairs)
+    head = statistics.mean(h[key] for _, h in pairs)
+    diffs = [h[key] - b[key] for b, h in pairs]
+    if not base:
+        return base, head, None, None, len(pairs)
+    half = T95.get(len(diffs) - 1, 1.96) * statistics.stdev(diffs) / len(diffs) ** 0.5 if len(diffs) > 1 else None
+    pct = lambda x: x / base * 100
+    return base, head, pct(statistics.mean(diffs)), pct(half) if half is not None else None, len(pairs)
+
+
+def cell(c, fmt, short=False):
+    if c is None:
+        return "n/a"
+    base, head, d, h, n = c
+    if d is None:
+        return f"{fmt.format(base)} → {fmt.format(head)}"
+    ci = f" [{d - h:+.1f}, {d + h:+.1f}]" if h is not None else ""
+    flag = ""
+    if h is not None and abs(d) > h:
+        flag = " 🔻" if d > 0 else " ▲"
+    if short:
+        return f"{d:+.1f}%{ci}{flag}"
+    return f"{fmt.format(base)} → {fmt.format(head)} ({d:+.1f}%{ci}){flag}"
+
+
+def main():
+    results, base_label, head_label = sys.argv[1:4]
+    rows, sizes = [], {}
+    for f in sorted(glob.glob(os.path.join(results, "*", "blocks.jsonl"))):
+        rows += [json.loads(l) for l in open(f) if l.strip()]
+    for f in glob.glob(os.path.join(results, "*", "sizes.json")):
+        sizes.update(json.load(open(f)))
+    groups = collections.defaultdict(list)
+    for r in rows:
+        groups[(r["scenario"], r["node_type"])].append(r)
+    scenarios = [s for s in SCENARIOS if any(r["scenario"] == s for r in rows)]
+    nodes = sorted({(r["node_type"], r["instance_type"], r["arch"]) for r in rows})
+    invalid = sum(not r.get("valid") for r in rows)
+    blocks = max((r["block"] for r in rows), default=0)
+
+    print("## 📊 EKS Performance Test Results\n")
+    print(f"**{head_label}** vs **{base_label}** on EKS, {blocks} alternating blocks per scenario on the same node "
+          "(base, head, head, base, ...). Each cell: head's change vs base, mean of the per-pair differences "
+          "with its 95% CI. 🔻 = higher, ▲ = lower, only when the CI excludes 0. Report only, no gate.\n")
+    if invalid:
+        print(f"**{invalid} block(s) dropped** (agent restarted or too few samples).\n")
+    print("| Scenario | Node | " + " | ".join(l for k, l, _ in METRICS if k in SUMMARY) + " |")
+    print("|---|---|" + "---|" * len(SUMMARY))
+    for s in scenarios:
+        for t, it, arch in nodes:
+            g = groups.get((s, t), [])
+            cells = [cell(compare(g, k), f, short=True) for k, _, f in METRICS if k in SUMMARY]
+            print(f"| {s} | {it} ({arch}) | " + " | ".join(cells) + " |")
+    print(f"\nLoad in every scenario: {LOAD}.\n")
+    for s in scenarios:
+        kib = round(sizes.get(s, {}).get("pod_bytes", 0) / 1024)
+        print(f"<details><summary><b>{s}</b>: {SCENARIOS[s].format(kib=kib)}</summary>\n")
+        print("| Metric | " + " | ".join(f"{it} ({arch})" for _, it, arch in nodes) + " |")
+        print("|---|" + "---|" * len(nodes))
+        for k, label, fmt in METRICS:
+            print(f"| {label} | " + " | ".join(cell(compare(groups.get((s, t), []), k), fmt) for t, _, _ in nodes) + " |")
+        print("\nbase → head (change [95% CI]). LIST bytes = full lists × the size of one full JSON list "
+              f"(pods {sizes.get(s, {}).get('pods', 0) / 2**20:.0f} MB, endpointslices "
+              f"{sizes.get(s, {}).get('endpointslices', 0) / 2**20:.1f} MB).\n</details>\n")
+
+
+if __name__ == "__main__":
+    main()

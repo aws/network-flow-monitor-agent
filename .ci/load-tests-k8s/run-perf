@@ -1,0 +1,143 @@
+#!/bin/bash
+# Runs the EKS perf test from the driver host (AL2023, x86_64) in the perf clusters' VPC.
+# The API endpoints are private, so the GitHub runner sends each step over SSM.
+#
+# Usage: run-perf lock <holder>       take every cluster's lock, in CLUSTERS order; prints held or busy <holder>
+#        run-perf release <holder>    give them back
+#        run-perf prepare             wait for the nodes, then kwok, load and fill pods, per cluster
+#        run-perf blocks <results>    the measured blocks, all clusters in parallel
+#        run-perf teardown            empty the clusters
+# Environment: CLUSTERS (space separated), REGION, IMAGE_PREFIX, AGENT_NODES (agent nodes per cluster),
+#              PLAN ("<cluster>=<scenario>,... ..."; default: all scenarios on one cluster, or the
+#              small-pod ones on the first and the big-pod ones on the second), BLOCKS, MEASURE.
+
+set -o errexit
+set -o pipefail
+set -o nounset
+
+cd "$(dirname "$0")"
+read -r -a cluster_list <<< "$CLUSTERS"
+KUBECTL_VERSION=v1.35.0
+KUBECTL_SHA256=a2e984a18a0c063279d692533031c1eff93a262afcc0afdc517375432d060989
+HELM_VERSION=v3.20.1
+HELM_SHA256=0165ee4a2db012cc657381001e593e981f42aa5707acdd50658326790c9d0dc3
+KWOK_VERSION=v0.8.0
+KWOK_SHA256=a4c16e6431e382dcb5c1903139344b7a68652f16a6460337fe17a678a426f405
+KWOK_STAGES_SHA256=2f28d95564ec43056c0873f7a25ac7d2a5bba4c8496c72f8b3ee73fd4f54ee24
+
+fetch() { # url sha256 dest
+    curl -fsSL --retry 3 -o "$3" "$1"
+    echo "$2  $3" | sha256sum -c --quiet
+}
+
+tools() {
+    [[ -x tools/helm ]] && return
+    mkdir -p tools .kwok
+    fetch "https://dl.k8s.io/release/${KUBECTL_VERSION}/bin/linux/amd64/kubectl" "$KUBECTL_SHA256" tools/kubectl
+    fetch "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz" "$HELM_SHA256" tools/helm.tgz
+    tar -xzf tools/helm.tgz -C tools --strip-components=1 linux-amd64/helm
+    chmod +x tools/kubectl tools/helm
+    fetch "https://github.com/kubernetes-sigs/kwok/releases/download/${KWOK_VERSION}/kwok.yaml" "$KWOK_SHA256" .kwok/kwok.yaml
+    fetch "https://github.com/kubernetes-sigs/kwok/releases/download/${KWOK_VERSION}/stage-fast.yaml" "$KWOK_STAGES_SHA256" .kwok/stage-fast.yaml
+    # kwok's fallback pod CIDR would overlap the VPC; every fake node brings its own anyway.
+    sed -i 's|cidr: 10.0.0.0/24|cidr: 10.200.0.0/16|' .kwok/kwok.yaml
+    # EKS refuses kwok's FlowSchema (it uses the exempt priority level); kwok works without it.
+    # kwok only keeps the fake nodes Ready: k8s/pods.py sets the pods' status itself, so drop the pod stages.
+    python3 -c '
+for path, drop in ((".kwok/kwok.yaml", "kind: FlowSchema"), (".kwok/stage-fast.yaml", "kind: Pod")):
+    docs = open(path).read().split("\n---\n")
+    open(path, "w").write("\n---\n".join(d for d in docs if drop not in d))
+'
+    for c in "${cluster_list[@]}"; do
+        aws eks update-kubeconfig --name "$c" --region "$REGION" --kubeconfig "kubeconfig-$c" > /dev/null
+    done
+}
+
+tools
+export PATH="$PWD/tools:$PATH"
+export CHART="$PWD/../../charts/amazon-network-flow-monitor-agent"
+
+on() { # cluster command... : run with that cluster's kubeconfig
+    local c=$1; shift
+    KUBECONFIG="$PWD/kubeconfig-$c" CLUSTER="$c" "$@"
+}
+
+parallel() { # step: run "step <cluster>" for every cluster at once, log to <step>-<cluster>.log
+    local pids=() c rc=0
+    for c in "${cluster_list[@]}"; do
+        "$1" "$c" > "$1-$c.log" 2>&1 &
+        pids+=($!)
+    done
+    for i in "${!pids[@]}"; do
+        wait "${pids[$i]}" || { rc=1; echo "::error::$1 failed on ${cluster_list[$i]}"; }
+        sed "s/^/[${cluster_list[$i]}] /" "$1-${cluster_list[$i]}.log" | tail -n 30
+    done
+    return $rc
+}
+
+scenarios() { # cluster -> its scenarios
+    local plan=${PLAN:-}
+    if [[ -z $plan ]]; then
+        if [[ ${#cluster_list[@]} == 1 ]]; then
+            plan="${cluster_list[0]}=small,small-om,big,big-om"
+        else
+            plan="${cluster_list[0]}=small,small-om ${cluster_list[1]}=big,big-om"
+        fi
+    fi
+    tr ' ' '\n' <<< "$plan" | sed -n "s/^$1=//p"
+}
+
+prepare_one() {
+    local c=$1 i
+    for i in $(seq 1 90); do
+        [[ $(on "$c" kubectl get nodes -l nfm-perf/role --no-headers 2>/dev/null | grep -cw Ready) -ge $((AGENT_NODES + 1)) ]] && break
+        sleep 10
+    done
+    on "$c" kubectl get nodes -l nfm-perf/role -L nfm-perf/role,nfm-perf/node-type,node.kubernetes.io/instance-type
+    on "$c" python3 -u perf.py teardown
+    on "$c" python3 -u perf.py setup
+    # The pod size of the first scenario; perf.py run refills when a later scenario needs another.
+    local first pad
+    first=$(scenarios "$c" | cut -d, -f1)
+    pad=$(python3 -c "import perf; print(perf.SCENARIOS['$first']['pad'])")
+    on "$c" python3 -u perf.py fill "$pad"
+}
+
+blocks_one() {
+    local c=$1
+    mkdir -p "$RESULTS/$c"
+    SCENARIOS=$(scenarios "$c") on "$c" python3 -u perf.py run "$RESULTS/$c/blocks.jsonl"
+}
+
+teardown_one() {
+    on "$1" python3 -u perf.py teardown
+}
+
+case $1 in
+    lock)
+        for c in "${cluster_list[@]}"; do
+            # Fixed order, and a run keeps what it already holds while it waits: no deadlock.
+            out=$(on "$c" python3 perf.py lock try "$2")
+            if [[ $out != held* ]]; then
+                echo "$out"  # busy <holder>
+                exit 0
+            fi
+        done
+        if [[ ! -e "held-$2" ]]; then
+            touch "held-$2"
+            # Renew every minute until release; a crashed run's lock lapses after perf.LOCK_TTL.
+            setsid nohup bash -c "while [[ -e held-$2 ]]; do
+                for c in ${cluster_list[*]}; do KUBECONFIG=$PWD/kubeconfig-\$c python3 perf.py lock renew '$2' > /dev/null; done
+                sleep 60; done" > renew.log 2>&1 < /dev/null &
+        fi
+        echo held
+        ;;
+    release)
+        rm -f "held-$2"
+        for ((i = ${#cluster_list[@]} - 1; i >= 0; i--)); do on "${cluster_list[$i]}" python3 perf.py lock release "$2"; done
+        ;;
+    prepare) parallel prepare_one ;;
+    blocks) RESULTS=$2 parallel blocks_one ;;
+    teardown) parallel teardown_one ;;
+    *) echo "unknown step: $1" >&2; exit 1 ;;
+esac
