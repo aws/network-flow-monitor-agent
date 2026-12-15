@@ -6,9 +6,12 @@ lg.py client   to TARGET (a ClusterIP, so kube-proxy DNATs every connection): 20
                connections pinged every 10 s, 500 new connections/s, and 100 fixed source ports
                reconnecting every 0.2 s with an RST close (the same 5-tuple back quickly: NAT reuse).
 """
-import asyncio, random, socket, struct, sys
+import asyncio, os, random, socket, struct, sys
 
 PORT = 7000
+# The pod's own IP (downward API, status.podIP): both the server and the client sockets bind to it,
+# never to every interface. The clusters are IPv4 only, so the primary pod IP is the only one.
+POD_IP = os.environ.get("POD_IP") or sys.exit("POD_IP is not set")
 
 
 async def serve():
@@ -21,7 +24,7 @@ async def serve():
             pass
         w.close()
 
-    async with await asyncio.start_server(handle, "0.0.0.0", PORT, backlog=4096) as srv:
+    async with await asyncio.start_server(handle, POD_IP, PORT, backlog=4096) as srv:
         await srv.serve_forever()
 
 
@@ -59,7 +62,7 @@ async def client(target):
                 # Linger 0: close sends RST and skips TIME_WAIT, so the port is free at once.
                 s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
                 s.setblocking(False)
-                s.bind(("0.0.0.0", sport))
+                s.bind((POD_IP, sport))
                 await asyncio.wait_for(loop.sock_connect(s, (host, PORT)), 5)
                 await loop.sock_sendall(s, b"hi\n")
                 await asyncio.wait_for(loop.sock_recv(s, 64), 5)

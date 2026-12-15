@@ -171,6 +171,7 @@ def deployment(name, args, node_selector, replicas=1):
                 "metadata": {"labels": {"name": name}}, "spec": {
                     "nodeSelector": node_selector, "tolerations": [{"operator": "Exists"}],
                     "containers": [{"name": "lg", "image": PY_IMAGE, "command": ["python3", "-u", "/s/lg.py", *args],
+                                    "env": [{"name": "POD_IP", "valueFrom": {"fieldRef": {"fieldPath": "status.podIP"}}}],
                                     "resources": {"requests": {"cpu": "100m", "memory": "64Mi"}},
                                     "volumeMounts": [{"name": "s", "mountPath": "/s"}]}],
                     "volumes": [{"name": "s", "configMap": {"name": "lg"}}]}}}}
@@ -197,8 +198,11 @@ def prepare(c, pad):
                                         "--dry-run=client", "-o", "yaml"))
     for f in ("kwok.yaml", "stage-fast.yaml"):
         c.kc("apply", "--server-side", "-f", os.path.join(TOOLS_DIR, f))
-    c.kc("patch", "deploy", "kwok-controller", "-n", "kube-system", "--type", "merge", "-p",
-         json.dumps({"spec": {"template": {"spec": {"nodeSelector": {"nfm-perf/role": "load"}}}}}))
+    # On the load node, and serving on its pod IP rather than every interface (upstream: 0.0.0.0:10247).
+    c.kc("patch", "deploy", "kwok-controller", "-n", "kube-system", "--type", "strategic", "-p", json.dumps(
+        {"spec": {"template": {"spec": {"nodeSelector": {"nfm-perf/role": "load"}, "containers": [
+            {"name": "kwok-controller", "args": ["--config=/root/.kwok/kwok.yaml", "--node-ip=$(POD_IP)",
+                                                 "--server-address=$(POD_IP):10247"]}]}}}}))
     c.apply([{"apiVersion": "v1", "kind": "Node",  # each with its own /20, outside the VPC range
               "metadata": {"name": f"kwok-{i:03d}", "labels": {"type": "kwok"},
                            "annotations": {"kwok.x-k8s.io/node": "fake", "node.alpha.kubernetes.io/ttl": "0"}},
