@@ -7,9 +7,11 @@ use crate::utils::conntrack_listener::ConntrackProvider;
 use crate::utils::{Clock, ConntrackListener, SystemBootClock};
 use nfm_common::SockContext;
 
+use hashbrown::hash_map::Entry;
 use hashbrown::HashMap;
 use log::error;
 use netlink_packet_netfilter::nfconntrack::nlas::ConnectionProperties;
+use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::rc::Rc;
 
@@ -53,7 +55,43 @@ impl NatResolver for NatResolverNoOp {
 
 /// The beyond-NAT tuples of one tuple's conntrack events, oldest first, each with the boot-clock
 /// time (us) it was received. A client reusing a 5-tuple makes one entry per connection.
-type Received = Vec<(u64, Rc<ConnectionProperties>)>;
+type Received = OneOrMany<(u64, Rc<ConnectionProperties>)>;
+const _: () = assert!(std::mem::size_of::<Received>() == 16);
+
+/// A key's values in insertion order. Most keys get one, which then needs no allocation; the
+/// box keeps a map slot as small as one value.
+#[allow(clippy::box_collection)]
+enum OneOrMany<T> {
+    One(T),
+    Many(Box<Vec<T>>),
+}
+
+impl<T> OneOrMany<T> {
+    fn as_slice(&self) -> &[T] {
+        match self {
+            Self::One(value) => std::slice::from_ref(value),
+            Self::Many(values) => values,
+        }
+    }
+
+    /// Appends `value` to the values of `key` in `map`.
+    fn push<K: Eq + Hash>(map: &mut HashMap<K, Self>, key: K, value: T) {
+        match map.entry(key) {
+            Entry::Vacant(e) => {
+                e.insert(Self::One(value));
+            }
+            Entry::Occupied(e) => {
+                e.replace_entry_with(|_, values| match values {
+                    Self::One(first) => Some(Self::Many(Box::new(vec![first, value]))),
+                    Self::Many(mut all) => {
+                        all.push(value);
+                        Some(Self::Many(all))
+                    }
+                });
+            }
+        }
+    }
+}
 
 pub struct NatResolverImpl {
     conntrack_listener: Box<dyn ConntrackProvider>,
@@ -86,12 +124,8 @@ impl NatResolver for NatResolverImpl {
             // by both sides to allow for either lookup.
             let orig_rc = Rc::new(new_entry.original);
             let reply_rc = Rc::new(new_entry.reply);
-            let by_orig = entry_cache.entry(orig_rc.clone()).or_default();
-            by_orig.push((now_us, reply_rc.clone()));
-            entry_cache
-                .entry(reply_rc)
-                .or_default()
-                .push((now_us, orig_rc));
+            OneOrMany::push(entry_cache, orig_rc.clone(), (now_us, reply_rc.clone()));
+            OneOrMany::push(entry_cache, reply_rc, (now_us, orig_rc));
         }
     }
 
@@ -108,7 +142,8 @@ impl NatResolver for NatResolverImpl {
         if sock_context.is_valid() {
             let internal_info = Self::sock_context_to_egress_cxn_info(sock_context).unwrap();
             for bucket in &self.conntrack_ringbuf {
-                if let Some((_, external_info)) = bucket.get(&internal_info).and_then(|e| e.last())
+                if let Some((_, external_info)) =
+                    bucket.get(&internal_info).and_then(|e| e.as_slice().last())
                 {
                     return Some(Self::ingress_cxn_info_to_sock_context(
                         external_info,
@@ -126,16 +161,23 @@ impl NatResolver for NatResolverImpl {
 
         // Connect times of the client sockets per tuple: an event received after a later
         // socket on the tuple connected may be that socket's. Only sockets that connected since
-        // the ring's oldest event matter.
+        // the ring's oldest event, and since the oldest unresolved client socket, matter.
         let ring_from_us = self.cleared_us.iter().copied().min().unwrap_or(0);
-        let mut connects: HashMap<ConnectionProperties, Vec<u64>> = HashMap::new();
+        let from_us = sock_cache
+            .iter_mut()
+            .filter(|(_, s)| s.context_external.is_none() && s.context.is_client)
+            .map(|(_, s)| s.agg_stats.stats.connect_start_us)
+            .filter(|&c| c >= ring_from_us)
+            .min()
+            .unwrap_or(u64::MAX);
+        let mut connects = HashMap::new();
         for (_key, sock_wrap) in sock_cache.iter_mut() {
             let connect_us = sock_wrap.agg_stats.stats.connect_start_us;
-            if connect_us < ring_from_us {
+            if connect_us < from_us {
                 continue;
             }
             if let Some(tuple) = Self::client_tuple(&sock_wrap.context, connect_us) {
-                connects.entry(tuple).or_default().push(connect_us);
+                OneOrMany::push(&mut connects, tuple, connect_us);
             }
         }
 
@@ -145,8 +187,10 @@ impl NatResolver for NatResolverImpl {
                 let entry = match Self::client_tuple(&sock_wrap.context, connect_us) {
                     // The ring may have lost the event of a socket that connected before it.
                     Some(_) if connect_us < ring_from_us => None,
+                    // In `connects`: it connected at or after `from_us`.
                     Some(tuple) => {
-                        let next = connects[&tuple].iter().filter(|&&c| c > connect_us).min();
+                        let later = connects[&tuple].as_slice().iter();
+                        let next = later.filter(|&&c| c > connect_us).min();
                         self.own_entry(&tuple, connect_us, next.copied().unwrap_or(u64::MAX))
                             .map(|e| Self::ingress_cxn_info_to_sock_context(&e, true))
                     }
@@ -184,7 +228,7 @@ impl NatResolverImpl {
         let now_us = clock.now_us();
         Self {
             conntrack_listener,
-            conntrack_ringbuf: std::array::from_fn(|_i| HashMap::with_capacity(4096)), // (2 + 8 + 8) * 4096 * RING_BUF_ENTRIES = ~0.22 MB upfront
+            conntrack_ringbuf: std::array::from_fn(|_i| HashMap::with_capacity(4096)), // (1 + 8 + 16) * 4096 * RING_BUF_ENTRIES = ~0.3 MB upfront
             ringbuf_index: 0,
             cleared_us: [now_us; RING_BUF_ENTRIES],
             clock,
@@ -215,8 +259,13 @@ impl NatResolverImpl {
     ) -> Option<Rc<ConnectionProperties>> {
         let mut own: Option<&(u64, Rc<ConnectionProperties>)> = None;
         let mut tied = false;
-        let events = self.conntrack_ringbuf.iter().filter_map(|b| b.get(tuple));
-        for event in events.flatten() {
+        // A bucket stops receiving when the next one is cleared: skip those that stopped before
+        // the connect.
+        let n = self.conntrack_ringbuf.len();
+        let events = (0..n)
+            .filter(|&i| i == self.ringbuf_index || self.cleared_us[(i + 1) % n] >= connect_us)
+            .filter_map(|i| self.conntrack_ringbuf[i].get(tuple));
+        for event in events.flat_map(OneOrMany::as_slice) {
             if event.0 < connect_us || event.0 >= until_us {
                 continue;
             }
@@ -426,6 +475,28 @@ mod test {
         resolver.perform_aggregation_cycle();
         assert_eq!(resolver.store_beyond_nat_entries(&mut cache).completed, 1);
         assert_eq!(backend(&cache, 0), Some(Ipv4Addr::new(10, 0, 9, 2)));
+    }
+
+    #[test]
+    fn test_own_entry_in_older_bucket_and_resolved_later_socket() {
+        // Its event is in the previous bucket once the ring advanced at 1.5 s.
+        let mut resolver = resolver_with_events(vec![(1_300_000, vec![reuse_entry("10.0.9.2")])]);
+        resolver.clock = Box::new(FakeClock { now_us: 1_500_000 });
+        resolver.perform_eviction();
+        let mut cache = clients(&[1_200_000]);
+        assert_eq!(resolver.store_beyond_nat_entries(&mut cache).completed, 1);
+        assert_eq!(backend(&cache, 0), Some(Ipv4Addr::new(10, 0, 9, 2)));
+
+        // A later socket resolved in an earlier cycle still bounds one with no event of its own.
+        let resolver = resolver_with_events(vec![(1_450_000, vec![reuse_entry("10.0.9.3")])]);
+        let mut cache = clients(&[1_400_000]);
+        assert_eq!(resolver.store_beyond_nat_entries(&mut cache).completed, 1);
+        cache.add_context(1, ctx(true), 1_200_000);
+        for (_, sock) in cache.iter_mut().filter(|(key, _)| **key == 1) {
+            sock.agg_stats.stats.connect_start_us = 1_200_000;
+        }
+        assert_eq!(resolver.store_beyond_nat_entries(&mut cache).partial, 1);
+        assert_eq!(backend(&cache, 1), None);
     }
 
     #[test]
