@@ -14,6 +14,8 @@
 #   --user-data <script>     UserData script content
 #   --block-device <json>    Block device mapping JSON
 #   --tags <json>            Additional tags JSON (merged with Name)
+#   --subnet-id <id>         Subnet to launch in (default: the default VPC)
+#   --security-group-id <id> Security group, with --subnet-id
 #   --retry                  Enable retry with exponential backoff (for throttling)
 #
 # Output: Prints instance ID to stdout.
@@ -32,6 +34,8 @@ NAME_TAG=""
 USER_DATA=""
 BLOCK_DEVICE=""
 EXTRA_TAGS=""
+SUBNET_ID=""
+SG_ID=""
 RETRY=false
 
 while [[ $# -gt 0 ]]; do
@@ -44,6 +48,8 @@ while [[ $# -gt 0 ]]; do
     --user-data) USER_DATA="$2"; shift 2 ;;
     --block-device) BLOCK_DEVICE="$2"; shift 2 ;;
     --tags) EXTRA_TAGS="$2"; shift 2 ;;
+    --subnet-id) SUBNET_ID="$2"; shift 2 ;;
+    --security-group-id) SG_ID="$2"; shift 2 ;;
     --retry) RETRY=true; shift ;;
     *) echo "Unknown option: $1" >&2; exit 1 ;;
   esac
@@ -78,6 +84,8 @@ CMD=(aws ec2 run-instances
 [ -n "$TAG_SPEC" ] && CMD+=(--tag-specifications "$TAG_SPEC")
 [ -n "$USER_DATA" ] && CMD+=(--user-data "$USER_DATA")
 [ -n "$BLOCK_DEVICE" ] && CMD+=(--block-device-mappings "$BLOCK_DEVICE")
+[ -n "$SUBNET_ID" ] && CMD+=(--subnet-id "$SUBNET_ID")
+[ -n "$SG_ID" ] && CMD+=(--security-group-ids "$SG_ID")
 
 # Execute with optional retry
 INSTANCE_ID=""
