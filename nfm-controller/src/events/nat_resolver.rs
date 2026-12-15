@@ -455,7 +455,7 @@ mod test {
     fn test_socket_without_its_own_entry_takes_no_other() {
         // The socket that connected at 1.2 s has no event of its own (lost, or it rode the
         // tuple's existing entry): neither the earlier entry nor the next socket's is its own.
-        let mut resolver = resolver_with_events(vec![
+        let resolver = resolver_with_events(vec![
             (1_000_000, vec![reuse_entry("10.0.9.1")]),
             (1_450_000, vec![reuse_entry("10.0.9.3")]),
         ]);
@@ -500,8 +500,23 @@ mod test {
     }
 
     #[test]
+    fn test_first_of_three_unresolved_sockets_is_bounded_by_the_second() {
+        // The first has no event of its own: the second socket's connect time bounds it, not
+        // only the latest socket's.
+        let resolver = resolver_with_events(vec![
+            (1_450_000, vec![reuse_entry("10.0.9.2")]),
+            (1_650_000, vec![reuse_entry("10.0.9.3")]),
+        ]);
+        let mut cache = clients(&[1_200_000, 1_400_000, 1_600_000]);
+        assert_eq!(resolver.store_beyond_nat_entries(&mut cache).completed, 2);
+        assert_eq!(backend(&cache, 0), None);
+        assert_eq!(backend(&cache, 1), Some(Ipv4Addr::new(10, 0, 9, 2)));
+        assert_eq!(backend(&cache, 2), Some(Ipv4Addr::new(10, 0, 9, 3)));
+    }
+
+    #[test]
     fn test_two_entries_received_together_are_not_guessed() {
-        let mut resolver = resolver_with_events(vec![(
+        let resolver = resolver_with_events(vec![(
             1_300_000,
             vec![reuse_entry("10.0.9.2"), reuse_entry("10.0.9.3")],
         )]);
