@@ -99,9 +99,9 @@ the other (plus a refill to large pods), about 75 min.
 |---|---|
 | 10 nodes for ~45 min | ~$2.1 |
 | 4 builders for ~10 min | ~$0.7 |
-| Audit log ingestion (most from writing 20k large pods; $0.50/GB) | ~$3-4 |
+| Audit log ingestion, ~10 GB at $0.50/GB (every pod write is logged with its body: the 20k large pods and their churn are most of it) | ~$5 |
 | Driver, Logs Insights | <$0.1 |
-| Total | ~$6-7 |
+| Total | ~$8 |
 
 Idle, the two clusters cost their control planes (2 × $73) plus one NAT gateway and its IP
 (~$36): about $180 a month.

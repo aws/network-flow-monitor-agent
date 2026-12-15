@@ -13,7 +13,7 @@
 # cluster), splits its scenarios across them and scales their node groups from 0 to 1 and back.
 # Other runs wait for the lock and say so on their PR. The API endpoints are private, so the test
 # runs on a driver host launched in the clusters' VPC and the runner talks to it over SSM.
-# About 42 min from push to comment and $6-7 per run; see .ci/load-tests-k8s/README.md.
+# About 42 min from push to comment and $8 per run; see .ci/load-tests-k8s/README.md.
 name: Load Tests (Kubernetes)
 
 on:
