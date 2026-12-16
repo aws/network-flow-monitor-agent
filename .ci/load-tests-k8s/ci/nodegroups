@@ -1,0 +1,32 @@
+#!/bin/bash
+# Node groups of the perf clusters (at most 1 node each).
+# Usage: nodegroups <region> up|down <cluster>...
+#   up:   move each group to the latest EKS AL2023 AMI of its cluster's version if it is behind (at
+#         0 nodes this replaces nothing; it also follows cluster upgrades), then scale to 1
+#   down: scale to 0; never fails, so it can run as cleanup
+set -o pipefail -o nounset
+REGION=$1 ACTION=$2
+shift 2
+rc=0
+retry() { for _ in 1 2 3 4 5 6; do "$@" > /dev/null && return 0; sleep 20; done; return 1; }  # update in progress
+
+for c in "$@"; do
+  version=$(aws eks describe-cluster --name "$c" --region "$REGION" --query cluster.version --output text)
+  for ng in $(aws eks list-nodegroups --cluster-name "$c" --region "$REGION" --query nodegroups --output text); do
+    args=(--cluster-name "$c" --nodegroup-name "$ng" --region "$REGION")
+    if [[ $ACTION == up ]]; then
+      read -r release ami <<< "$(aws eks describe-nodegroup "${args[@]}" --query 'nodegroup.[releaseVersion,amiType]' --output text)"
+      arch=x86_64; [[ $ami == *ARM* ]] && arch=arm64
+      latest=$(aws ssm get-parameter --region "$REGION" --query Parameter.Value --output text \
+        --name "/aws/service/eks/optimized-ami/$version/amazon-linux-2023/$arch/standard/recommended/release_version")
+      # Releases read like 1.35.11-20261210; a group newer than the parameter is left alone.
+      if [[ $(printf '%s\n' "$release" "$latest" | sort -V | head -n 1) != "$latest" ]]; then
+        echo "$ng: $release -> $latest"
+        retry aws eks update-nodegroup-version "${args[@]}" && aws eks wait nodegroup-active "${args[@]}" || rc=1
+      fi
+    fi
+    retry aws eks update-nodegroup-config "${args[@]}" \
+      --scaling-config "minSize=0,maxSize=1,desiredSize=$([[ $ACTION == up ]] && echo 1 || echo 0)" || rc=1
+  done
+done
+[[ $ACTION == down ]] || exit $rc

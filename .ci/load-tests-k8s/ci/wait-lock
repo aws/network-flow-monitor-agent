@@ -1,0 +1,34 @@
+#!/bin/bash
+# Takes the perf clusters' lock (perf.py lock, on the driver), waiting while another run holds it.
+# While it waits on a PR, one comment there names the holder; it is edited when this run starts.
+# Usage: wait-lock <holder> <timeout-minutes>
+# Env: SSM_INSTANCE_ID, SSM_REGION, CLUSTERS; for the comment PR_NUMBER (may be empty), GH_TOKEN,
+#      GITHUB_REPOSITORY, RUN_URL.
+set -o errexit -o pipefail -o nounset
+start=$(date +%s) id=""
+comment() {
+  [[ -n "${PR_NUMBER:-}" ]] || return 0
+  if [[ -z $id ]]; then
+    id=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments" -f body="$1" --jq .id) || id=none  # never post twice
+  else
+    gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" -f body="$1" > /dev/null || true
+  fi
+}
+while true; do
+  out=$("$(dirname "$0")/../../common/scripts/run-ssm.sh" 300 \
+    "bash -c 'cd /opt/perf/.ci/load-tests-k8s && CLUSTERS=\"$CLUSTERS\" REGION=$SSM_REGION python3 perf.py lock $1'" \
+    | grep -oE '(held|busy .*)$' | tail -n 1 || true)
+  waited=$(( ($(date +%s) - start) / 60 ))
+  if [[ $out == held ]]; then
+    [[ -n $id ]] && comment "▶️ EKS perf bench started after ${waited} min in the queue ([run]($RUN_URL))."
+    exit 0
+  fi
+  holder=${out#busy }
+  if [[ $waited -ge $2 ]]; then
+    comment "❌ EKS perf bench still busy with \`${holder:-?}\` after ${waited} min; re-run later ([run]($RUN_URL))."
+    echo "::error::EKS perf clusters busy with ${holder:-?} for ${waited} min (limit $2). Re-run later."
+    exit 1
+  fi
+  [[ -n $id ]] || comment "⏳ EKS perf bench busy with \`${holder:-?}\`, queued ([run]($RUN_URL))."
+  sleep 60
+done

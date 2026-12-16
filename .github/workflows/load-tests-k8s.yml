@@ -1,0 +1,233 @@
+# EKS performance test: base and head builds of the agent in alternating blocks on the same EKS
+# nodes, reported on the PR with head's change vs base and its 95% CI. Report only, never a gate.
+# PRs: base = main. Nightly: main vs the latest release. Dispatch: any two refs.
+# Clusters nfm-perf-k8s-a/-b come from CDK (GithubPerfEksStack in NetworkSonarMonitoringAgentReleaseStressTestCDK);
+# until they exist the workflow skips. See .ci/load-tests-k8s/README.md.
+name: Load Tests (Kubernetes)
+
+on:
+  workflow_dispatch:
+    inputs:
+      base: { description: 'Base ref', type: string, default: main }
+      head: { description: 'Head ref (default: this ref)', type: string, default: '' }
+  schedule:
+    - cron: '17 3 * * *'
+  pull_request:
+    branches: [main]
+    # Skipped only for changes that cannot reach the agent binary, image or chart; when in doubt, run.
+    paths: ['**', '!**/*.md', '!docs/**', '!LICENSE', '!NOTICE', '!.github/**', '.github/workflows/load-tests-k8s.yml']
+
+# A push cancels the PR's older run (its cleanup still runs). Runs queue on the in-cluster lock.
+concurrency:
+  group: load-tests-k8s-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CLUSTERS: nfm-perf-k8s-a nfm-perf-k8s-b
+  ECR_REPO: nfm-agent-integration-test
+  RUN: ${{ github.run_id }}-${{ github.run_attempt }}
+
+jobs:
+  check-access:
+    runs-on: ubuntu-22.04
+    permissions:
+      id-token: write
+    outputs:
+      ready: ${{ steps.ref.outputs.ready }}
+      base: ${{ steps.ref.outputs.base }}
+      head: ${{ steps.ref.outputs.head }}
+      label: ${{ steps.ref.outputs.label }}
+      pr: ${{ github.event.number }}
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0 }
+      - uses: aws-actions/configure-aws-credentials@v6
+        id: aws-creds
+        continue-on-error: true
+        with:
+          role-to-assume: ${{ secrets.PR_PERF_TEST_AWS_ROLE_ARN }}
+          aws-region: ${{ secrets.PR_PERF_TEST_AWS_REGION }}
+          mask-aws-account-id: true
+      - id: ref
+        if: steps.aws-creds.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IN_BASE: ${{ inputs.base }}
+          IN_HEAD: ${{ inputs.head }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if ! aws eks describe-cluster --name "${CLUSTERS%% *}" > /dev/null 2>&1; then
+            echo "::notice::EKS perf clusters not deployed yet: skipping"; exit 0
+          fi
+          case "${{ github.event_name }}" in
+            pull_request) base=main; head=$PR_HEAD; label="#${{ github.event.number }}" ;;
+            schedule) base=$(gh api "repos/${{ github.repository }}/releases/latest" --jq .tag_name); head=main; label=main ;;
+            *) base=$IN_BASE; head=${IN_HEAD:-${{ github.sha }}}; label=$head ;;
+          esac
+          sha() { git rev-parse --verify "origin/$1^{commit}" 2>/dev/null || git rev-parse --verify "$1^{commit}"; }
+          { echo "ready=true"; echo "base=$(sha "$base")"; echo "head=$(sha "$head")"; echo "label=$label vs $base"; } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: check-access
+    if: needs.check-access.outputs.ready == 'true'
+    name: Build (${{ matrix.ref }}, ${{ matrix.arch }})
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    permissions:
+      id-token: write
+      contents: read
+    strategy:
+      matrix:
+        ref: [head, base]
+        arch: [amd64, arm64]
+        include:
+          - { arch: amd64, ami: "al2023-ami-2023*-kernel-6.1-x86_64", type: c6a.8xlarge }
+          - { arch: arm64, ami: "al2023-ami-2023*-kernel-6.1-arm64", type: c7g.8xlarge }
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.check-access.outputs[matrix.ref] }}
+          path: src
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.PR_PERF_TEST_AWS_ROLE_ARN }}
+          aws-region: ${{ secrets.PR_PERF_TEST_AWS_REGION }}
+          mask-aws-account-id: true
+      - id: ec2
+        run: |
+          SRC="s3://${{ secrets.PR_PERF_TEST_BUCKET }}/load-tests-k8s/$RUN/src-${{ matrix.ref }}-${{ matrix.arch }}.tgz"
+          tar czf /tmp/src.tgz --exclude=.git --exclude=target -C src . && aws s3 cp /tmp/src.tgz "$SRC" --quiet
+          echo "src=$SRC" >> "$GITHUB_OUTPUT"
+          .ci/common/scripts/launch-instance.sh --retry --instance-type ${{ matrix.type }} \
+            --ami-id "$(.ci/common/scripts/resolve-ami.sh "$AWS_REGION" "${{ matrix.ami }}")" --region "$AWS_REGION" \
+            --instance-role "${{ secrets.PR_PERF_TEST_INSTANCE_ROLE }}" \
+            --block-device '[{"DeviceName":"/dev/xvda","Ebs":{"VolumeSize":30,"VolumeType":"gp3"}}]' \
+            --tags '[{Key=Name,Value=nfm-perf-k8s-build-${{ github.run_id }}},{Key=Purpose,Value=performance-testing}]'
+      - name: Build and push the image (Dockerfile.k8s, as integration-tests-k8s.yml)
+        run: |
+          .ci/common/scripts/wait-ssm.sh "$SSM_INSTANCE_ID" "$SSM_REGION" 180
+          REG="${{ secrets.PR_PERF_TEST_ECR_REGISTRY }}"
+          IMAGE="$REG/$ECR_REPO:perf-k8s-$RUN-${{ matrix.ref }}-${{ matrix.arch }}"
+          .ci/common/scripts/run-ssm.sh 1500 "bash -c '
+            set -e; export HOME=/root
+            yum install -y docker awscli > /dev/null && systemctl start docker
+            aws ecr get-login-password --region $SSM_REGION | docker login -u AWS --password-stdin $REG
+            mkdir -p /tmp/b && cd /tmp/b && aws s3 cp ${{ steps.ec2.outputs.src }} src.tgz --quiet && tar xzf src.tgz
+            docker build -f Dockerfile.k8s -t $IMAGE . > /tmp/build.log 2>&1 || { tail -n 60 /tmp/build.log; exit 1; }
+            docker push $IMAGE | tail -n 1'"
+      - if: always()
+        run: .ci/common/scripts/terminate-instance.sh
+
+  # While the images build: driver host, lock, AMI update and scale-up, kwok and the 20k pods.
+  prepare:
+    needs: check-access
+    if: needs.check-access.outputs.ready == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 190
+    permissions:
+      id-token: write
+      contents: read
+      pull-requests: write
+    outputs:
+      driver: ${{ steps.driver.outputs.instance-id }}
+      locked: ${{ steps.lock.outcome == 'success' }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.PR_PERF_TEST_AWS_ROLE_ARN }}
+          aws-region: ${{ secrets.PR_PERF_TEST_AWS_REGION }}
+          mask-aws-account-id: true
+          role-duration-seconds: 14400  # the lock wait can take up to 150 min
+      - id: driver
+        run: |
+          tar czf /tmp/perf.tgz .ci charts && aws s3 cp /tmp/perf.tgz "s3://${{ secrets.PR_PERF_TEST_BUCKET }}/load-tests-k8s/$RUN/perf.tgz" --quiet
+          # In the clusters' VPC (private API endpoints); subnet and security group come from the CDK stack.
+          .ci/common/scripts/launch-instance.sh --retry --instance-type t3.medium --region "$AWS_REGION" \
+            --ami-id "$(.ci/common/scripts/resolve-ami.sh "$AWS_REGION" "al2023-ami-2023*-kernel-6.1-x86_64")" \
+            --instance-role GithubK8sPerfTestDriverRole \
+            --subnet-id "$(aws ec2 describe-subnets --filters Name=tag:nfm-perf-k8s/subnet,Values=private --query 'Subnets[0].SubnetId' --output text)" \
+            --security-group-id "$(aws ec2 describe-security-groups --filters Name=group-name,Values=nfm-perf-k8s-driver --query 'SecurityGroups[0].GroupId' --output text)" \
+            --tags '[{Key=Name,Value=nfm-perf-k8s-driver-${{ github.run_id }}},{Key=Purpose,Value=performance-testing}]'
+      - run: |
+          .ci/common/scripts/wait-ssm.sh "$SSM_INSTANCE_ID" "$SSM_REGION" 300
+          .ci/common/scripts/run-ssm.sh 300 "bash -c 'mkdir -p /opt/perf && cd /opt/perf && aws s3 cp s3://${{ secrets.PR_PERF_TEST_BUCKET }}/load-tests-k8s/$RUN/perf.tgz . --quiet && tar xzf perf.tgz'"
+      - id: lock
+        env:
+          PR_NUMBER: ${{ needs.check-access.outputs.pr }}
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: .ci/load-tests-k8s/ci/wait-lock "run-$RUN" 150
+      - run: |
+          # shellcheck disable=SC2086
+          .ci/load-tests-k8s/ci/nodegroups "$AWS_REGION" up $CLUSTERS
+          AGENT_NODES=$(( $(aws eks list-nodegroups --cluster-name "${CLUSTERS%% *}" --query 'length(nodegroups)') - 1 ))
+          .ci/common/scripts/run-ssm.sh 1800 "bash -c 'cd /opt/perf/.ci/load-tests-k8s && CLUSTERS=\"$CLUSTERS\" REGION=$AWS_REGION AGENT_NODES=$AGENT_NODES python3 perf.py prepare run-$RUN'"
+
+  perf-test:
+    needs: [check-access, build, prepare]
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    permissions:
+      id-token: write
+      contents: read
+      pull-requests: write
+    env:
+      SSM_INSTANCE_ID: ${{ needs.prepare.outputs.driver }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.PR_PERF_TEST_AWS_ROLE_ARN }}
+          aws-region: ${{ secrets.PR_PERF_TEST_AWS_REGION }}
+          mask-aws-account-id: true
+      - name: Blocks on both clusters (about 25 min)
+        run: |
+          S3="s3://${{ secrets.PR_PERF_TEST_BUCKET }}/load-tests-k8s/$RUN/results"
+          SSM_REGION=$AWS_REGION .ci/common/scripts/run-ssm.sh 3300 "bash -c 'cd /opt/perf/.ci/load-tests-k8s && rc=0
+            CLUSTERS=\"$CLUSTERS\" REGION=$AWS_REGION IMAGE_PREFIX=${{ secrets.PR_PERF_TEST_ECR_REGISTRY }}/$ECR_REPO:perf-k8s-$RUN \
+              python3 perf.py blocks run-$RUN /opt/perf/results || rc=\$?
+            aws s3 cp /opt/perf/results $S3 --recursive --quiet; exit \$rc'"
+          aws s3 cp "$S3" results --recursive --quiet
+          .ci/load-tests-k8s/report results "${{ needs.check-access.outputs.label }}" | tee results/comment.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with: { name: load-tests-k8s, path: results/, retention-days: 90 }
+      - if: needs.check-access.outputs.pr != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh pr comment "${{ needs.check-access.outputs.pr }}" --body-file results/comment.md
+
+  cleanup:
+    needs: [check-access, build, prepare, perf-test]
+    if: always() && needs.check-access.outputs.ready == 'true'
+    runs-on: ubuntu-22.04
+    permissions:
+      id-token: write
+      contents: read
+    env:
+      SSM_INSTANCE_ID: ${{ needs.prepare.outputs.driver }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: aws-actions/configure-aws-credentials@v6
+        with:
+          role-to-assume: ${{ secrets.PR_PERF_TEST_AWS_ROLE_ARN }}
+          aws-region: ${{ secrets.PR_PERF_TEST_AWS_REGION }}
+          mask-aws-account-id: true
+      - if: env.SSM_INSTANCE_ID != ''
+        run: |
+          perf() { SSM_REGION=$AWS_REGION .ci/common/scripts/run-ssm.sh "$1" "bash -c 'cd /opt/perf/.ci/load-tests-k8s && CLUSTERS=\"$CLUSTERS\" REGION=$AWS_REGION python3 perf.py $2'" || true; }
+          if [[ "${{ needs.prepare.outputs.locked }}" == true ]]; then  # only the lock holder touches the clusters
+            perf 900 teardown
+            # shellcheck disable=SC2086
+            .ci/load-tests-k8s/ci/nodegroups "$AWS_REGION" down $CLUSTERS
+          fi
+          perf 120 "release run-$RUN"  # also what was taken while waiting; else it lapses in 15 min
+          .ci/common/scripts/terminate-instance.sh "$SSM_INSTANCE_ID" "$AWS_REGION"
+      - run: |
+          aws ecr batch-delete-image --repository-name "$ECR_REPO" --image-ids \
+            "imageTag=perf-k8s-$RUN-"{head,base}-{amd64,arm64} > /dev/null || true
+          aws s3 rm "s3://${{ secrets.PR_PERF_TEST_BUCKET }}/load-tests-k8s/$RUN/" --recursive --quiet || true
