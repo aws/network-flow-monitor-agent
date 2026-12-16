@@ -7,6 +7,9 @@
 //! Each watcher owns one store and is its only writer: the pod watcher writes the [`PodStore`],
 //! the EndpointSlice watcher the [`SliceStore`]. Nothing is copied between them.
 //!
+//! The watchers decode only the fields listed in `slim_objects`: a field read here must be kept
+//! there too.
+//!
 //! A lookup of an IP ([`Site`]) gathers its candidates once: the store pods there (a pod-network
 //! IP's one holder, or a node IP's hostNetwork pods) and every slice listing of the IP, each with
 //! its provenance (uid, resourceVersion, ports). Each listing gets one verdict ([`Claim`]), from
@@ -208,6 +211,10 @@ pub(crate) struct Pods {
 }
 
 impl Pods {
+    fn is_empty(&self) -> bool {
+        self.by_name.is_empty()
+    }
+
     fn get(&self, namespace: &str, name: &str) -> Option<&Arc<PodRecord>> {
         self.by_name.get(namespace).and_then(|pods| pods.get(name))
     }
@@ -481,7 +488,9 @@ impl PodStore {
                 let namespace = self.namespaces.get(namespace);
                 self.deleted.add(now, namespace, name.as_str().into(), gone);
             }
-            Event::Init => self.pending = Some(Pods::default()),
+            // The first list builds the live store directly: with nothing to drop at InitDone,
+            // the store swapped in then would be a second copy of it.
+            Event::Init => self.pending = (!self.live.is_empty()).then(Pods::default),
             Event::InitDone => {
                 let Some(pending) = self.pending.take() else {
                     return;
@@ -591,6 +600,10 @@ pub(crate) struct Slices {
 }
 
 impl Slices {
+    fn is_empty(&self) -> bool {
+        self.slices.is_empty()
+    }
+
     fn remove(&mut self, key: &str) {
         let Some(old) = self.slices.remove(key) else {
             return;
@@ -692,7 +705,7 @@ impl SliceStore {
                     store.remove(&key);
                 }
             }
-            Event::Init => self.pending = Some(Slices::default()),
+            Event::Init => self.pending = (!self.live.is_empty()).then(Slices::default),
             Event::InitDone => {
                 if let Some(pending) = self.pending.take() {
                     self.live = pending;
@@ -1254,6 +1267,35 @@ mod tests {
         assert_eq!(other.0.get() >> 63, 1);
         assert_eq!(Some(other), Uid::parse(Some("not-a-uuid")));
         assert_ne!(Some(other), Uid::parse(Some("not-a-uuid-2")));
+    }
+
+    #[test]
+    fn test_first_list_fills_the_live_store_and_a_relist_builds_a_new_one() {
+        use k8s_openapi::api::core::v1::PodStatus;
+        let pod = |name: &str| Pod {
+            metadata: ObjectMeta {
+                name: Some(name.into()),
+                namespace: Some("ns".into()),
+                ..Default::default()
+            },
+            status: Some(PodStatus {
+                pod_ip: Some("10.0.0.1".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let mut store = PodStore::default();
+        store.handle(Event::Init);
+        assert!(store.pending.is_none());
+        store.handle(Event::InitApply(pod("a")));
+        store.handle(Event::InitDone);
+        assert!(store.live.get("ns", "a").is_some());
+        // The relist has to drop what it does not list.
+        store.handle(Event::Init);
+        assert!(store.pending.is_some());
+        store.handle(Event::InitApply(pod("b")));
+        store.handle(Event::InitDone);
+        assert!(store.live.get("ns", "a").is_none() && store.live.get("ns", "b").is_some());
     }
 
     #[test]

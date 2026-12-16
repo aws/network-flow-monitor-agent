@@ -13,6 +13,7 @@
 //! automatically discovers virtual interfaces for container networking monitoring.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::Arc;
 
 use crate::{
@@ -42,7 +43,9 @@ mod namespace_manager;
 mod netns_stats;
 pub(crate) mod types;
 
-use discovery::{get_pod_info_from_iface, HostInterfaceMetricValues, InterfaceDiscovery};
+use discovery::{
+    get_host_ips, get_pod_info_from_iface, HostInterfaceMetricValues, InterfaceDiscovery,
+};
 use namespace_manager::NetworkNamespaceManager;
 use netns_stats::{NetNsInterfaceMetricValues, NetNsStats};
 use types::NamespaceId;
@@ -338,17 +341,29 @@ impl InterfaceMetricsProvider {
                     .namespace_manager
                     .get_namespace_info()
                     .unwrap_or_default();
-                let pod_mappings = self.get_ip_pod_info_mapping();
+                let pod_mappings = self.get_ip_pod_info_mapping(&ns_info);
                 (Some(ns_info), pod_mappings)
             }
         };
         (ns_to_pid, pod_info)
     }
 
-    fn get_ip_pod_info_mapping(&self) -> Option<IpToPodMapping> {
-        self.k8s_metadata
-            .as_ref()
-            .map(|k8s_metadata| k8s_metadata.get_ip_to_pod_mapping(&[]))
+    /// Pod mappings for this node's IPs only: the network namespace IPs and the host's own
+    /// interface IPs (hostNetwork pods) are the only keys `build_metric_key` looks up. Asking for
+    /// every pod in the cluster copied the whole pod map on every scrape.
+    fn get_ip_pod_info_mapping(&self, ns_info: &NamespaceMapping) -> Option<IpToPodMapping> {
+        self.k8s_metadata.as_ref().map(|k8s_metadata| {
+            let mut local_ips: Vec<IpAddr> = ns_info
+                .values()
+                .flat_map(|ns| ns.ip_addresses.iter().copied())
+                .collect();
+            local_ips.extend(get_host_ips());
+            if local_ips.is_empty() {
+                // An empty filter means "everything" to get_ip_to_pod_mapping.
+                return IpToPodMapping::new();
+            }
+            k8s_metadata.get_ip_to_pod_mapping(&local_ips)
+        })
     }
 
     fn build_metric_key(
@@ -601,7 +616,7 @@ mod tests {
         let provider =
             InterfaceMetricsProvider::new(&ComputePlatform::Ec2K8sEks, Some(k8s_metadata));
 
-        let mapping = provider.get_ip_pod_info_mapping();
+        let mapping = provider.get_ip_pod_info_mapping(&NamespaceMapping::new());
         assert!(mapping.is_some());
     }
 
@@ -609,8 +624,47 @@ mod tests {
     fn test_get_ip_pod_info_mapping_none() {
         let provider = InterfaceMetricsProvider::new(&ComputePlatform::Ec2Plain, None);
 
-        let mapping = provider.get_ip_pod_info_mapping();
+        let mapping = provider.get_ip_pod_info_mapping(&NamespaceMapping::new());
         assert!(mapping.is_none());
+    }
+
+    #[test]
+    fn test_get_ip_pod_info_mapping_only_local_ips() {
+        use crate::kubernetes::kubernetes_metadata_collector::PodInfo;
+        use crate::open_metrics::providers::interface_metrics_provider::types::{
+            NamespaceInfo, ProcessId,
+        };
+        use std::collections::HashMap as StdHashMap;
+        use std::str::FromStr;
+
+        let local_ip = IpAddr::from_str("10.99.0.1").unwrap();
+        let remote_ip = IpAddr::from_str("10.99.0.2").unwrap();
+        let pod = |name: &str| PodInfo {
+            name: name.into(),
+            namespace: "ns".into(),
+            service_name: String::new(),
+        };
+        let pods: StdHashMap<IpAddr, StdHashMap<i32, PodInfo>> = StdHashMap::from([
+            (local_ip, StdHashMap::from([(0, pod("local"))])),
+            (remote_ip, StdHashMap::from([(0, pod("remote"))])),
+        ]);
+        let mut k8s_metadata = KubernetesMetadataCollector::new();
+        k8s_metadata.seed_pod_info(pods);
+        let k8s_metadata = Arc::new(k8s_metadata);
+        let provider =
+            InterfaceMetricsProvider::new(&ComputePlatform::Ec2K8sEks, Some(k8s_metadata));
+        let ns_info = NamespaceMapping::from([(
+            NamespaceId::new(1),
+            NamespaceInfo {
+                pid: ProcessId::new(1),
+                ns_file: None,
+                ip_addresses: vec![local_ip],
+            },
+        )]);
+
+        let mapping = provider.get_ip_pod_info_mapping(&ns_info).unwrap();
+        assert!(mapping.contains_key(&local_ip));
+        assert!(!mapping.contains_key(&remote_ip));
     }
 
     #[test]

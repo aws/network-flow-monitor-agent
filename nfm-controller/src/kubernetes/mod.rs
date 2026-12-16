@@ -8,3 +8,4 @@ pub mod kubernetes_metadata_collector;
 pub(crate) mod metadata_store;
 #[cfg(feature = "open-metrics")]
 pub mod podresources_v1;
+pub(crate) mod slim_objects;
