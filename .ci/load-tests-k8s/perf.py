@@ -196,8 +196,8 @@ def prepare(c, pad):
         c.kc("create", "namespace", ns, check=False)
     c.kc("apply", "-f", "-", input=c.kc("create", "configmap", "lg", "-n", NS, f"--from-file={HERE}/lg.py",
                                         "--dry-run=client", "-o", "yaml"))
-    for f in ("kwok.yaml", "stage-fast.yaml"):
-        c.kc("apply", "--server-side", "-f", os.path.join(TOOLS_DIR, f))
+    for f in ("kwok.yaml", "stage-fast.yaml"):  # forced: the previous run's patch below owns the controller's args
+        c.kc("apply", "--server-side", "--force-conflicts", "-f", os.path.join(TOOLS_DIR, f))
     # On the load node, and serving on its pod IP rather than every interface (upstream: 0.0.0.0:10247).
     c.kc("patch", "deploy", "kwok-controller", "-n", "kube-system", "--type", "strategic", "-p", json.dumps(
         {"spec": {"template": {"spec": {"nodeSelector": {"nfm-perf/role": "load"}, "containers": [

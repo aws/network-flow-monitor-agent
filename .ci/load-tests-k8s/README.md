@@ -2,8 +2,8 @@
 
 `.github/workflows/load-tests-k8s.yml` runs a base and a head build of the agent on the same EKS
 nodes and comments head's change vs base on the PR. Report only. Runs on every PR (except changes
-to `*.md`, `docs/`, `LICENSE`, `NOTICE`, other workflows), nightly (main vs the latest release) and
-by hand (any two refs). Until the clusters exist it skips.
+to `*.md`, `docs/`, `LICENSE`, `NOTICE`, other workflows) and by hand (any two refs). Until the
+clusters exist it skips.
 
 **Clusters.** `nfm-perf-k8s-a` and `-b` (CDK: `GithubPerfEksStack`), private API endpoints, each with
 one tainted node per agent type (m6a.large 8 GiB, m6a.xlarge 16 GiB, m6a.4xlarge 64 GiB, m7g.xlarge
