@@ -196,8 +196,8 @@ def prepare(c, pad):
         c.kc("create", "namespace", ns, check=False)
     c.kc("apply", "-f", "-", input=c.kc("create", "configmap", "lg", "-n", NS, f"--from-file={HERE}/lg.py",
                                         "--dry-run=client", "-o", "yaml"))
-    for f in ("kwok.yaml", "stage-fast.yaml"):
-        c.kc("apply", "--server-side", "-f", os.path.join(TOOLS_DIR, f))
+    for f in ("kwok.yaml", "stage-fast.yaml"):  # forced: the previous run's patch below owns the controller's args
+        c.kc("apply", "--server-side", "--force-conflicts", "-f", os.path.join(TOOLS_DIR, f))
     # On the load node, and serving on its pod IP rather than every interface (upstream: 0.0.0.0:10247).
     c.kc("patch", "deploy", "kwok-controller", "-n", "kube-system", "--type", "strategic", "-p", json.dumps(
         {"spec": {"template": {"spec": {"nodeSelector": {"nfm-perf/role": "load"}, "containers": [
@@ -291,34 +291,25 @@ def churn(c, rate, stop):
 
 # --- measurement ----------------------------------------------------------------------------------------
 
-METRIC = re.compile(r'^(apiserver_request_total|apiserver_response_sizes_sum|apiserver_longrunning_requests)'
-                    r'\{([^}]*)\} (\S+)$', re.M)
+WATCHES = re.compile(r'^apiserver_longrunning_requests\{([^}]*)\} (\S+)$', re.M)
 
 
-def apiserver(c, scrapes=8):
-    """{replica: {(metric, resource, verb): value}} for cluster-wide pod and EndpointSlice requests.
-    The endpoint balances over the API server replicas and each counts only what it served, so a
-    handful of parallel scrapes (one connection each) collects every replica, keyed by its start time."""
+def pod_watches(c, scrapes=8):
+    """Open cluster-wide pod watches, summed over the API server replicas. The endpoint balances over
+    the replicas and each counts only what it serves, so a handful of parallel scrapes (one connection
+    each) collects every replica, keyed by its start time."""
     def one(_):
         text = c.kc("get", "--raw", "/metrics", check=False)
         start = re.search(r"^process_start_time_seconds (\S+)$", text, re.M)
-        vals = {}
-        for name, labels, v in METRIC.findall(text):
+        n = 0
+        for labels, v in WATCHES.findall(text):
             lb = dict(re.findall(r'(\w+)="([^"]*)"', labels))
-            if lb.get("scope") == "cluster" and lb.get("resource") in ("pods", "endpointslices") \
-                    and lb.get("subresource") == "" and lb.get("verb") in ("LIST", "WATCH"):
-                if name != "apiserver_request_total" or lb.get("code") == "200":
-                    key = (name, lb["resource"], lb["verb"])
-                    vals[key] = vals.get(key, 0) + float(v)
-        return (start.group(1) if start else None), vals
+            if lb.get("scope") == "cluster" and lb.get("resource") == "pods" and lb.get("subresource") == "" \
+                    and lb.get("verb") == "WATCH":
+                n += float(v)
+        return (start.group(1) if start else None), n
     with cf.ThreadPoolExecutor(scrapes) as ex:
-        return {k: v for k, v in ex.map(one, range(scrapes)) if k}
-
-
-def delta(before, after, key):
-    if not before or set(before) != set(after):
-        return None  # a replica not seen both times
-    return sum(after[r].get(key, 0) - before[r].get(key, 0) for r in after)
+        return sum(dict(r for r in ex.map(one, range(scrapes)) if r[0]).values())
 
 
 def release_name(variant, t):
@@ -364,25 +355,19 @@ def sample(c, pod, container, om):
 
 def block(c, scen, k, variant, nodes):
     cfg = SCENARIOS[scen]
-    watches = ("apiserver_longrunning_requests", "pods", "WATCH")
-    before = apiserver(c)
-    base_watches = sum(r.get(watches, 0) for r in before.values())
+    base_watches = pod_watches(c)
     with cf.ThreadPoolExecutor(8) as ex:
         list(ex.map(lambda t: install(c, variant, t, nodes[t][0], cfg["om"]), nodes))
-    # Every agent opens its pod watch when its initial list is done (agents are unattributed here).
-    pods, synced, deadline = {}, None, time.time() + 300
+    # Wait until every agent opens its pod watch, the end of its initial list (agents are unattributed here).
+    pods, deadline = {}, time.time() + 300
     while time.time() < deadline:
         for t in nodes:
             items = [p for p in c.kj("get", "pods", "-n", NS, "-l", f"name={release_name(variant, t)}")["items"]
                      if not p["metadata"].get("deletionTimestamp")]
             st = (items[0]["status"].get("containerStatuses") or [{}])[0].get("state", {}) if items else {}
             if "running" in st:
-                pods[t] = (items[0]["metadata"]["name"], ts(st["running"]["startedAt"]))
-        if len(pods) == len(nodes) and synced is None:
-            now = apiserver(c, 4)
-            if sum(r.get(watches, 0) for r in now.values()) - base_watches >= len(nodes):
-                synced = time.time() - max(s for _, s in pods.values())
-        if synced is not None:
+                pods[t] = items[0]["metadata"]["name"]
+        if len(pods) == len(nodes) and pod_watches(c, 4) - base_watches >= len(nodes):
             break
         time.sleep(3)
     c.kc("rollout", "restart", "deploy", "-n", NS, "-l", "app=client")  # reopen client connections
@@ -391,34 +376,22 @@ def block(c, scen, k, variant, nodes):
     while time.time() < t0 + MEASURE:
         tick = time.time()
         with cf.ThreadPoolExecutor(8) as ex:
-            for t, s in zip(pods, ex.map(lambda t: sample(c, pods[t][0], release_name(variant, t), cfg["om"]), pods)):
+            for t, s in zip(pods, ex.map(lambda t: sample(c, pods[t], release_name(variant, t), cfg["om"]), pods)):
                 samples[t].append(s)
         time.sleep(max(0, 10 - (time.time() - tick)))
     rows = []
-    for t, (pod, _) in pods.items():
+    for t, pod in pods.items():
         ss = [s for s in samples[t] if s[1] >= 0]
         info = c.kc("get", "pod", "-n", NS, pod, "-o", "json", check=False)
         restarts = sum(x.get("restartCount", 0) for x in json.loads(info)["status"]["containerStatuses"]) if info else None
-        logs = c.kc("logs", "-n", NS, pod, f"--since-time={datetime.utcfromtimestamp(t0):%Y-%m-%dT%H:%M:%SZ}", check=False)
-        enriched = [int(m) for m in re.findall(r'enriched_flows"?[=:]\s*"?(\d+)', logs)]
         row = {"cluster": c.name, "scenario": scen, "block": k, "variant": variant, "node_type": t,
-               "instance_type": nodes[t][1], "arch": nodes[t][0], "valid": restarts == 0 and len(ss) >= 3,
-               "sync_s": synced, "pod_kib": round(cfg["pad"] + 4.4)}
+               "instance_type": nodes[t][1], "arch": nodes[t][0], "valid": restarts == 0 and len(ss) >= 3}
         if len(ss) >= 2:
             row.update(cpu_mcores=(ss[-1][1] - ss[0][1]) / (ss[-1][0] - ss[0][0]) / 1000,
                        rss_mb=statistics.median(s[2] for s in ss) / 2**20, peak_mb=ss[-1][3] / 2**20)
-        if enriched:
-            row["enriched_per_publish"] = statistics.mean(enriched)
         rows.append(row)
     with cf.ThreadPoolExecutor(8) as ex:
         list(ex.map(lambda t: uninstall(c, release_name(variant, t)), nodes))
-    after = apiserver(c)
-    for res in ("pods", "endpointslices"):  # per agent: every agent of the block ran the same build
-        n = delta(before, after, ("apiserver_request_total", res, "LIST"))
-        b = delta(before, after, ("apiserver_response_sizes_sum", res, "LIST"))
-        for row in rows:
-            row[f"lists_{res}"] = n / len(nodes) if n is not None else None
-            row[f"list_mb_{res}"] = b / len(nodes) / 2**20 if b is not None else None
     return rows
 
 

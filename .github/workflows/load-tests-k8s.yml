@@ -1,6 +1,6 @@
 # EKS performance test: base and head builds of the agent in alternating blocks on the same EKS
-# nodes, reported on the PR with head's change vs base and its 95% CI. Report only, never a gate.
-# PRs: base = main. Nightly: main vs the latest release. Dispatch: any two refs.
+# nodes, reported on the PR with head's change vs base. Report only, never a gate.
+# PRs: base = main. Dispatch: any two refs.
 # Clusters nfm-perf-k8s-a/-b come from CDK (GithubPerfEksStack in NetworkSonarMonitoringAgentReleaseStressTestCDK);
 # until they exist the workflow skips. See .ci/load-tests-k8s/README.md.
 name: Load Tests (Kubernetes)
@@ -10,8 +10,6 @@ on:
     inputs:
       base: { description: 'Base ref', type: string, default: main }
       head: { description: 'Head ref (default: this ref)', type: string, default: '' }
-  schedule:
-    - cron: '17 3 * * *'
   pull_request:
     branches: [main]
     # Skipped only for changes that cannot reach the agent binary, image or chart; when in doubt, run.
@@ -54,7 +52,6 @@ jobs:
       - id: ref
         if: steps.aws-creds.outcome == 'success'
         env:
-          GH_TOKEN: ${{ github.token }}
           IN_BASE: ${{ inputs.base }}
           IN_HEAD: ${{ inputs.head }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
@@ -64,7 +61,6 @@ jobs:
           fi
           case "${{ github.event_name }}" in
             pull_request) base=main; head=$PR_HEAD; label="#${{ github.event.number }}" ;;
-            schedule) base=$(gh api "repos/${{ github.repository }}/releases/latest" --jq .tag_name); head=main; label=main ;;
             *) base=$IN_BASE; head=${IN_HEAD:-${{ github.sha }}}; label=$head ;;
           esac
           sha() { git rev-parse --verify "origin/$1^{commit}" 2>/dev/null || git rev-parse --verify "$1^{commit}"; }
