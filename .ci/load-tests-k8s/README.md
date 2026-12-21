@@ -19,11 +19,9 @@ source ports reused every 0.2 s with an RST close (NAT fast reuse), plus pod chu
 6 blocks (base, head, head, base, base, head); a block installs the chart fresh, waits for every
 agent's initial list, warms up 30 s and measures 60 s.
 
-**Metrics.** CPU, RSS (cgroup anon, median) and peak from the agent container's cgroup; enriched flows
-from its log. From the API server's metrics (`apiserver_request_total`, `apiserver_response_sizes`,
-summed over replicas, before and after each block): pod LIST requests and bytes. These have no
-client label, so they are per block (all agents of a block run the same build), not per node. The
-comment has the layout of the EC2 load test's: changes beyond ±10% are listed as significant.
+**Metrics.** CPU, RSS (cgroup `memory.stat` anon, median) and peak memory (`memory.peak`, incl. page
+cache) from the agent container's cgroup. The comment has the layout of the EC2 load test's: a change
+is listed as significant when it is beyond ±10% and the 95% CI of the per-pair differences excludes 0.
 
 **Lock.** A Lease per cluster, taken in a fixed order, renewed every minute by the driver, lapsing
 15 min after a crash, freed by cleanup. A waiting run comments on its PR and gives up after 150 min.

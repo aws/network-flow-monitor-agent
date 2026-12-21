@@ -1,5 +1,5 @@
 # EKS performance test: base and head builds of the agent in alternating blocks on the same EKS
-# nodes, reported on the PR with head's change vs base and its 95% CI. Report only, never a gate.
+# nodes, reported on the PR with head's change vs base. Report only, never a gate.
 # PRs: base = main. Dispatch: any two refs.
 # Clusters nfm-perf-k8s-a/-b come from CDK (GithubPerfEksStack in NetworkSonarMonitoringAgentReleaseStressTestCDK);
 # until they exist the workflow skips. See .ci/load-tests-k8s/README.md.

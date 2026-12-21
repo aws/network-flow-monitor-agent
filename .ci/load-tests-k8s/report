@@ -5,20 +5,25 @@ the EC2 load test's comment (.ci/load-tests/bin/compare-performance).
 Usage: report <results-dir> "<head> vs <base>"
 
 Blocks 2i-1 and 2i are a base/head pair on the same node. Baseline and Current are the means over the
-pairs; Change is head vs base in percent. A change beyond ±10% is significant, as in the EC2 test.
+pairs; Change is head vs base in percent. A change is significant when it is beyond ±10%, as in the EC2
+test, and the 95% confidence interval of the per-pair differences (head - base) excludes 0.
 """
 import collections, glob, json, statistics, sys
 
 METRICS = [  # key, label
-    ("cpu_mcores", "CPU (mcores)"), ("rss_mb", "RSS, cgroup anon (MB)"), ("peak_mb", "cgroup peak (MB)"),
-    ("lists_pods", "pod LIST requests per agent"), ("list_mb_pods", "pod LIST MB per agent"),
-    ("enriched_per_publish", "enriched flows per report"),
+    ("cpu_mcores", "CPU (mcores)"), ("rss_mb", "RSS (MB)"), ("peak_mb", "Peak memory (MB)"),
 ]
+SCENARIOS = {"small": "20k small pods", "small-om": "20k small pods + OpenMetrics",
+             "big": "20k large pods (~105 KiB)", "big-om": "20k large pods + OpenMetrics"}
 THRESHOLD = 10
+# Two-sided 95% Student t quantiles by degrees of freedom (pairs - 1); 1.96 beyond.
+T95 = [12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160, 2.145,
+       2.131, 2.120, 2.110, 2.101, 2.093, 2.086, 2.080, 2.074, 2.069, 2.064, 2.060, 2.056, 2.052, 2.048,
+       2.045, 2.042]
 
 
 def compare(rows, key):
-    """(baseline, current, change %), change None when the baseline is 0; None without a pair."""
+    """(baseline, current, change %, CI excludes 0), change None when the baseline is 0; None without a pair."""
     by = {r["block"]: r for r in rows if r["valid"] and r.get(key) is not None}
     pairs = [(by[b], by[b + 1]) for b in by if b % 2 and b + 1 in by]
     pairs = [(x, y) if x["variant"] == "base" else (y, x) for x, y in pairs]
@@ -26,7 +31,15 @@ def compare(rows, key):
         return None
     base = statistics.mean(b[key] for b, _ in pairs)
     head = statistics.mean(h[key] for _, h in pairs)
-    return base, head, (head - base) / base * 100 if base else None
+    diffs = [h[key] - b[key] for b, h in pairs]
+    n = len(diffs)  # the mean of the differences is head - base
+    excl = n > 1 and abs(head - base) > (T95[n - 2] if n - 1 <= len(T95) else 1.96) * statistics.stdev(diffs) / n ** 0.5
+    return base, head, (head - base) / base * 100 if base else None, excl
+
+
+def significant(c):
+    """Shown under Significant Changes: no pair, no baseline, or beyond ±THRESHOLD with the CI excluding 0."""
+    return not c or c[2] is None or (abs(c[2]) > THRESHOLD and c[3])
 
 
 def pct(change):
@@ -66,23 +79,24 @@ def main():
     raw = [(k, name, s, it, cells[k, s, it]) for k, name in METRICS for s in scenarios for it in insts]
 
     def line(name, s, it, c):
-        return f"| {name} | {s} | {it} | " + (f"{c[0]:.1f} | {c[1]:.1f} | {pct(c[2])} |" if c else "N/A | N/A | N/A |")
+        return f"| {name} | {SCENARIOS.get(s, s)} | {it} | " + (f"{c[0]:.1f} | {c[1]:.1f} | {pct(c[2])} |" if c else "N/A | N/A | N/A |")
 
-    visible = [line(*r[1:]) for r in raw if not r[4] or r[4][2] is None or abs(r[4][2]) > THRESHOLD]
+    visible = [line(*r[1:]) for r in raw if significant(r[4])]
     print("## 📊 Significant Changes")
-    print("\n".join([header, *visible]) if visible else f"No significant changes (all within ±{THRESHOLD}% of base).")
+    print("\n".join([header, *visible]) if visible else "No significant changes.")
 
     print("\n<details><summary>Full detail: change vs base per metric (rows = scenario, columns = instance type)"
           "</summary>\n")
     for k, name in METRICS:
         print(f"\n**{name}**\n\n| Scenario | " + " | ".join(insts) + " |\n|-----|" + "---|" * len(insts))
         for s in scenarios:
-            print(f"| {s} | " + " | ".join(pct(cells[k, s, it][2]) if cells[k, s, it] else "" for it in insts) + " |")
+            print(f"| {SCENARIOS.get(s, s)} | " + " | ".join(pct(cells[k, s, it][2]) if cells[k, s, it] else "" for it in insts) + " |")
     print("\n</details>\n\n<details><summary>Raw values (baseline, current)</summary>\n")
     print("\n".join([header, *(line(*r[1:]) for r in raw)]))
     print("\n</details>\n")
-    print("Scenarios: small ~4 KiB and big ~105 KiB pods (20k), -om with OpenMetrics on. LIST counts come from "
-          "the API server's metrics, shared by the agents of a block. See `.ci/load-tests-k8s/README.md`.")
+    print(f"Significant: change beyond ±{THRESHOLD}% and the 95% CI of the per-pair differences excludes 0. "
+          "RSS = agent container anonymous memory (cgroup memory.stat anon); peak = container memory high-water "
+          "mark incl. page cache. See `.ci/load-tests-k8s/README.md`.")
 
 
 if __name__ == "__main__":
