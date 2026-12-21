@@ -369,20 +369,17 @@ def block(c, scen, k, variant, nodes):
     base_watches = sum(r.get(watches, 0) for r in before.values())
     with cf.ThreadPoolExecutor(8) as ex:
         list(ex.map(lambda t: install(c, variant, t, nodes[t][0], cfg["om"]), nodes))
-    # Every agent opens its pod watch when its initial list is done (agents are unattributed here).
-    pods, synced, deadline = {}, None, time.time() + 300
+    # Wait until every agent opens its pod watch, the end of its initial list (agents are unattributed here).
+    pods, deadline = {}, time.time() + 300
     while time.time() < deadline:
         for t in nodes:
             items = [p for p in c.kj("get", "pods", "-n", NS, "-l", f"name={release_name(variant, t)}")["items"]
                      if not p["metadata"].get("deletionTimestamp")]
             st = (items[0]["status"].get("containerStatuses") or [{}])[0].get("state", {}) if items else {}
             if "running" in st:
-                pods[t] = (items[0]["metadata"]["name"], ts(st["running"]["startedAt"]))
-        if len(pods) == len(nodes) and synced is None:
-            now = apiserver(c, 4)
-            if sum(r.get(watches, 0) for r in now.values()) - base_watches >= len(nodes):
-                synced = time.time() - max(s for _, s in pods.values())
-        if synced is not None:
+                pods[t] = items[0]["metadata"]["name"]
+        if len(pods) == len(nodes) and sum(
+                r.get(watches, 0) for r in apiserver(c, 4).values()) - base_watches >= len(nodes):
             break
         time.sleep(3)
     c.kc("rollout", "restart", "deploy", "-n", NS, "-l", "app=client")  # reopen client connections
@@ -391,19 +388,18 @@ def block(c, scen, k, variant, nodes):
     while time.time() < t0 + MEASURE:
         tick = time.time()
         with cf.ThreadPoolExecutor(8) as ex:
-            for t, s in zip(pods, ex.map(lambda t: sample(c, pods[t][0], release_name(variant, t), cfg["om"]), pods)):
+            for t, s in zip(pods, ex.map(lambda t: sample(c, pods[t], release_name(variant, t), cfg["om"]), pods)):
                 samples[t].append(s)
         time.sleep(max(0, 10 - (time.time() - tick)))
     rows = []
-    for t, (pod, _) in pods.items():
+    for t, pod in pods.items():
         ss = [s for s in samples[t] if s[1] >= 0]
         info = c.kc("get", "pod", "-n", NS, pod, "-o", "json", check=False)
         restarts = sum(x.get("restartCount", 0) for x in json.loads(info)["status"]["containerStatuses"]) if info else None
         logs = c.kc("logs", "-n", NS, pod, f"--since-time={datetime.utcfromtimestamp(t0):%Y-%m-%dT%H:%M:%SZ}", check=False)
         enriched = [int(m) for m in re.findall(r'enriched_flows"?[=:]\s*"?(\d+)', logs)]
         row = {"cluster": c.name, "scenario": scen, "block": k, "variant": variant, "node_type": t,
-               "instance_type": nodes[t][1], "arch": nodes[t][0], "valid": restarts == 0 and len(ss) >= 3,
-               "sync_s": synced, "pod_kib": round(cfg["pad"] + 4.4)}
+               "instance_type": nodes[t][1], "arch": nodes[t][0], "valid": restarts == 0 and len(ss) >= 3}
         if len(ss) >= 2:
             row.update(cpu_mcores=(ss[-1][1] - ss[0][1]) / (ss[-1][0] - ss[0][0]) / 1000,
                        rss_mb=statistics.median(s[2] for s in ss) / 2**20, peak_mb=ss[-1][3] / 2**20)

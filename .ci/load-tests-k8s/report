@@ -1,40 +1,42 @@
 #!/usr/bin/env python3
-"""PR comment from perf.py rows: head's change vs base per scenario and node type.
+"""PR comment from perf.py rows: head's change vs base per scenario and node type, in the layout of
+the EC2 load test's comment (.ci/load-tests/bin/compare-performance).
 
 Usage: report <results-dir> "<head> vs <base>"
 
-Blocks 2i-1 and 2i are a base/head pair on the same node. A cell is the mean of the per-pair
-differences (head - base) as a percent of base, with its 95% CI (Student t); flagged only when the
-CI excludes 0.
+Blocks 2i-1 and 2i are a base/head pair on the same node. Baseline and Current are the means over the
+pairs; Change is head vs base in percent. A change beyond ±10% is significant, as in the EC2 test.
 """
 import collections, glob, json, statistics, sys
 
-METRICS = [  # key, label; the first three go in the summary table
-    ("cpu_mcores", "CPU (mcores)"), ("rss_mb", "RSS, cgroup anon (MB)"),
-    ("sync_s", "initial list, all agents (s)"), ("peak_mb", "cgroup peak (MB)"),
+METRICS = [  # key, label
+    ("cpu_mcores", "CPU (mcores)"), ("rss_mb", "RSS, cgroup anon (MB)"), ("peak_mb", "cgroup peak (MB)"),
     ("lists_pods", "pod LIST requests per agent"), ("list_mb_pods", "pod LIST MB per agent"),
     ("enriched_per_publish", "enriched flows per report"),
 ]
-T95 = {1: 12.71, 2: 4.30, 3: 3.18, 4: 2.78, 5: 2.57}
+THRESHOLD = 10
 
 
 def compare(rows, key):
+    """(baseline, current, change %), change None when the baseline is 0; None without a pair."""
     by = {r["block"]: r for r in rows if r["valid"] and r.get(key) is not None}
     pairs = [(by[b], by[b + 1]) for b in by if b % 2 and b + 1 in by]
     pairs = [(x, y) if x["variant"] == "base" else (y, x) for x, y in pairs]
     if not pairs:
-        return "n/a"
+        return None
     base = statistics.mean(b[key] for b, _ in pairs)
     head = statistics.mean(h[key] for _, h in pairs)
-    if not base:
-        return f"{base:.1f} → {head:.1f}"
-    d = [(h[key] - b[key]) / base * 100 for b, h in pairs]
-    out = f"{base:.1f} → {head:.1f} ({statistics.mean(d):+.1f}%"
-    if len(d) < 2:
-        return out + ")"
-    half = T95.get(len(d) - 1, 2.0) * statistics.stdev(d) / len(d) ** 0.5
-    flag = (" 🔻" if statistics.mean(d) > 0 else " ▲") if abs(statistics.mean(d)) > half else ""
-    return out + f" ±{half:.1f}){flag}"
+    return base, head, (head - base) / base * 100 if base else None
+
+
+def pct(change):
+    return "N/A" if change is None else f"{change:+.1f}%"
+
+
+def size(it):
+    """m6a.large < m6a.xlarge < m6a.4xlarge, then the next family."""
+    family, s = it.split(".")
+    return family, 0 if s == "large" else int(s[:-6] or 1)
 
 
 def main():
@@ -42,30 +44,45 @@ def main():
     rows = [json.loads(l) for f in glob.glob(f"{results}/*.jsonl") for l in open(f) if l.strip()]
     groups = collections.defaultdict(list)
     for r in rows:
-        groups[r["scenario"], r["node_type"]].append(r)
+        groups[r["scenario"], r["instance_type"]].append(r)
     scenarios = list(dict.fromkeys(r["scenario"] for r in sorted(rows, key=lambda r: r["cluster"])))
-    nodes = sorted({(r["node_type"], r["instance_type"], r["arch"]) for r in rows})
+    insts = sorted({r["instance_type"] for r in rows}, key=size)
+    cells = {(k, s, it): compare(groups[s, it], k) for k, _ in METRICS for s in scenarios for it in insts}
+
     print("## 📊 EKS Performance Test Results\n")
-    print(f"**{label}**: base → head, change (± 95% CI) over "
-          f"{max((r['block'] for r in rows), default=0) // 2} base/head pairs per scenario on the same node. "
-          "🔻 higher, ▲ lower, only when the CI excludes 0. Report only.\n")
+    print(f"**{label}**: means of {max((r['block'] for r in rows), default=0) // 2} base/head pairs per "
+          "scenario on the same node. Report only.\n")
     dropped = sum(not r["valid"] for r in rows)
     if dropped:
         print(f"**{dropped} block(s) dropped** (agent restarted or too few samples).\n")
-    print("| Scenario | Node | " + " | ".join(l for _, l in METRICS[:3]) + " |\n|---|---|---|---|---|")
-    for s in scenarios:
-        for t, it, arch in nodes:
-            print(f"| {s} | {it} ({arch}) | " + " | ".join(compare(groups[s, t], k) for k, _ in METRICS[:3]) + " |")
-    for s in scenarios:
-        kib = next((r["pod_kib"] for r in rows if r["scenario"] == s), 0)
-        print(f"\n<details><summary><b>{s}</b> (20k pods of ~{kib} KiB)</summary>\n")
-        print("| Metric | " + " | ".join(it for _, it, _ in nodes) + " |\n|---|" + "---|" * len(nodes))
-        for k, label in METRICS:
-            print(f"| {label} | " + " | ".join(compare(groups[s, t], k) for t, _, _ in nodes) + " |")
-        print("\n</details>")
-    print("\nInitial list and LIST counts come from the API server's metrics, shared by the agents of a block, "
-          "so they are the same for every node. Load: churn, and per agent node 2000 long-lived + 500 new "
-          "connections/s plus 100 source ports reused every 0.2 s. See `.ci/load-tests-k8s/README.md`.")
+
+    print("## 📈 Aggregated Metrics Comparison\n| Metric | Avg Change |\n|--------|------------|")
+    for k, name in METRICS:
+        changes = [c[2] for (m, _, _), c in cells.items() if m == k and c and c[2] is not None]
+        print(f"| {name} | {pct(statistics.mean(changes) if changes else None)} |")
+
+    header = ("| Metric | Scenario | Instance Type | Baseline | Current | Change |\n"
+              "|--------|----------|---------------|----------|---------|--------|")
+    raw = [(k, name, s, it, cells[k, s, it]) for k, name in METRICS for s in scenarios for it in insts]
+
+    def line(name, s, it, c):
+        return f"| {name} | {s} | {it} | " + (f"{c[0]:.1f} | {c[1]:.1f} | {pct(c[2])} |" if c else "N/A | N/A | N/A |")
+
+    visible = [line(*r[1:]) for r in raw if not r[4] or r[4][2] is None or abs(r[4][2]) > THRESHOLD]
+    print("## 📊 Significant Changes")
+    print("\n".join([header, *visible]) if visible else f"No significant changes (all within ±{THRESHOLD}% of base).")
+
+    print("\n<details><summary>Full detail: change vs base per metric (rows = scenario, columns = instance type)"
+          "</summary>\n")
+    for k, name in METRICS:
+        print(f"\n**{name}**\n\n| Scenario | " + " | ".join(insts) + " |\n|-----|" + "---|" * len(insts))
+        for s in scenarios:
+            print(f"| {s} | " + " | ".join(pct(cells[k, s, it][2]) if cells[k, s, it] else "" for it in insts) + " |")
+    print("\n</details>\n\n<details><summary>Raw values (baseline, current)</summary>\n")
+    print("\n".join([header, *(line(*r[1:]) for r in raw)]))
+    print("\n</details>\n")
+    print("Scenarios: small ~4 KiB and big ~105 KiB pods (20k), -om with OpenMetrics on. LIST counts come from "
+          "the API server's metrics, shared by the agents of a block. See `.ci/load-tests-k8s/README.md`.")
 
 
 if __name__ == "__main__":
